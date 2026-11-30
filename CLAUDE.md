@@ -165,7 +165,10 @@ There are no per-category templates and no examples/troubleshooting templates. `
   - `.claude-plugin/marketplace.json`
   - `plugins/*/​.claude-plugin/plugin.json` for each collection
 - Creates idempotent PR with branch `chore/regenerate-skills`
-- PR is reused for subsequent runs (force push updates)
+- PR is reused for subsequent runs: the branch is rebuilt from `main` and force pushed, so never commit to it by hand
+- Publishes only from `main` or a release-please PR; a manual run from any other ref is a dry run
+- A failed run on `main` opens one issue ("Generate Skills workflow is failing"); later failures comment on it and the next success closes it
+- Nothing reaches `main` until that PR is merged, so an open PR means the skills lag the docs
 
 ### `release.yml`
 - Automated releases via release-please

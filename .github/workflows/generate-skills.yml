@@ -8,6 +8,13 @@ on:
     branches: [main]
     types: [opened, synchronize]
 
+# Docs releases can dispatch minutes apart. Runs share one branch, so they must
+# not publish concurrently. A superseded pending run is dropped, which is safe:
+# the newer one generates from newer docs.
+concurrency:
+  group: generate-skills-${{ github.head_ref || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   generate:
     # Run on manual/repository dispatch, or on release-please PRs
@@ -59,7 +66,18 @@ jobs:
             --release-manifest ./.release-please-manifest.json \
             --templates skillgen/templates
 
+      # A manual run from any other ref generates and reports, but publishes
+      # nothing: it would otherwise put that ref's commits on the shared
+      # regeneration branch.
+      - name: Show generated changes (dry run)
+        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
+        run: |
+          git add -A plugins/ .claude-plugin/marketplace.json README.md
+          echo "Dry run: not on main, nothing will be pushed"
+          git diff --cached --stat
+
       - name: Create pull request or commit to existing PR
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           # Pass context through the environment rather than interpolating it
@@ -80,6 +98,14 @@ jobs:
           # but only in the paths we care about (not untracked ael-docs/)
           if [ -z "$(git status --porcelain plugins/ .claude-plugin/marketplace.json README.md)" ]; then
             echo "No changes detected in plugins/, marketplace.json, or README.md, skipping commit"
+            # main already matches the docs, so a regeneration PR that is still
+            # open proposes outdated content. Say so instead of passing silently.
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              STALE_PR=$(gh pr list --head chore/regenerate-skills --base main --json number --jq '.[0].number // empty')
+              if [ -n "$STALE_PR" ]; then
+                echo "::warning::main matches the docs, but regeneration PR #$STALE_PR is still open and outdated"
+              fi
+            fi
             exit 0
           fi
 
@@ -105,17 +131,12 @@ jobs:
             # Triggered by workflow_dispatch or repository_dispatch - create standalone PR
             BRANCH="chore/regenerate-skills"
 
-            # Check if branch exists remotely
-            if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-              echo "Branch $BRANCH exists, checking out and resetting"
-              git fetch origin "$BRANCH"
-              git checkout -B "$BRANCH" "origin/$BRANCH"
-              # Re-stage changes after checkout
-              git add -A plugins/ .claude-plugin/marketplace.json README.md
-            else
-              echo "Creating new branch $BRANCH"
-              git checkout -b "$BRANCH"
-            fi
+            # Always rebuild the branch from the checked-out main, keeping the
+            # freshly generated files. Never check out the existing remote
+            # branch here: git refuses to overwrite the generated files with
+            # that branch's older copies, and the run fails for as long as the
+            # regeneration PR stays open.
+            git checkout -B "$BRANCH"
 
             # Commit changes
             SKILL_COUNT=$(find plugins/ -name "SKILL.md" | wc -l | xargs)
@@ -177,3 +198,53 @@ jobs:
                 --head "$BRANCH"
             fi
           fi
+
+  # A failed run blocks nothing and nobody opens the Actions tab, so failures
+  # went unnoticed for months. Keep one issue open for as long as it is broken.
+  report:
+    needs: generate
+    if: |
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.generate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="Generate Skills workflow is failing"
+
+          # Match on the bot as creator, so nobody else's issue can be reused.
+          ISSUE=$(gh api --method GET "repos/$REPO/issues" \
+            -f state=open -f creator='github-actions[bot]' -f per_page=100 \
+            | jq -r --arg title "$TITLE" \
+                '[.[] | select(.title == $title and .pull_request == null)][0].number // empty')
+
+          case "$RESULT" in
+            failure)
+              if [ -z "$ISSUE" ]; then
+                gh issue create --repo "$REPO" --title "$TITLE" --body "Skills are not being regenerated, so they drift from the documentation until this is fixed.
+
+          First failed run: $RUN_URL
+
+          Each further failure is added as a comment. The next successful run closes this issue."
+              else
+                gh issue comment "$ISSUE" --repo "$REPO" --body "Still failing: $RUN_URL"
+              fi
+              ;;
+            success)
+              if [ -n "$ISSUE" ]; then
+                gh issue close "$ISSUE" --repo "$REPO" --comment "Fixed: $RUN_URL succeeded."
+              fi
+              ;;
+            *)
+              echo "Nothing to report for result: $RESULT"
+              ;;
+          esac
