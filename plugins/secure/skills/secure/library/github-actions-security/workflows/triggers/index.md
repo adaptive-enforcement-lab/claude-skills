@@ -292,3 +292,27 @@ Configure the `pr-previews` environment in Settings → Environments with requir
 ```yaml
 name: Fork Security Scan
 on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  security-scan:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.head.repo.fork == true
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect workflow changes
+        run: |
+          if git diff --name-only origin/main... | grep -q '^\.github/workflows/'; then
+            echo "::warning::This PR modifies workflows"
+            exit 1
+          fi
+
+      - run: npm audit --production
+```

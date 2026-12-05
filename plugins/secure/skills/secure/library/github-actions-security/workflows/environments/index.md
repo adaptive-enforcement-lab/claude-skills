@@ -266,7 +266,9 @@ jobs:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
 
-      - run: ./scripts/deploy.sh ${{ github.event.inputs.environment }}
+      - env:
+          ENVIRONMENT: ${{ github.event.inputs.environment }}
+        run: ./scripts/deploy.sh "$ENVIRONMENT"
 ```
 
 Environment secrets `WIF_PROVIDER` and `WIF_SERVICE_ACCOUNT` are scoped to `staging` and `production` environments with different values.
@@ -341,3 +343,10 @@ jobs:
 ```
 
 **Protection Flow**:
+
+1. Security scan completes
+2. Workflow waits 15 minutes (wait timer)
+3. Two reviewers must approve
+4. Branch policy verified (`main` only)
+5. Deployment executes
+6. Slack notification sent
