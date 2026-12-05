@@ -34,105 +34,40 @@ Understanding the distinction:
   - Policy-as-code that *rejects* non-compliant resources
   - SLSA provenance that *attests* build integrity
 
-**Litmus test**: Can this be bypassed?
+**Litmus test**: Can a developer bypass this control?
 
-- If **yes** → Belongs in Enforce (make it mandatory)
-- If **no** → Belongs in Secure (it's a finding/fix tool)
+- If **yes** → It belongs in **Secure** (it finds issues, but doesn't mandate fixes).
+- If **no** → It belongs in **Enforce** (it makes security mandatory).
 
 ### What You'll Find Here
 
 #### Branch Protection
 
-Enforce code reviews, status checks, commit signatures, and up-to-date branches on protected branches.
-
-**Why it matters**: Prevents direct commits to main, ensures peer review, and blocks broken code from reaching production.
-
-**Key topics**:
-
-- Required reviewers and review counts
-- Required status checks (tests, security scans, linting)
-- Commit signature verification
-- Administrator bypass restrictions
+Require code reviews, status checks, and commit signatures on protected branches to prevent direct commits and ensure peer review.
 
 #### Pre-commit Hooks
 
-Block commits violating security policies, code standards, or compliance, using client-side and server-side hooks.
-
-**Why it matters**: Catch violations at commit time, before CI/CD ever runs. Fastest possible feedback loop.
-
-**Key topics**:
-
-- Secret detection (prevent credential leaks)
-- Code formatting and linting enforcement
-- Conventional commit enforcement
-- Custom validation hooks
+Catch violations at commit time, before CI/CD runs, by blocking commits that violate security policies, code standards, or compliance.
 
 #### Status Checks
 
-Gate pull request merges with GitHub status checks, requiring passing tests, security scans, policy validation, and approval.
-
-**Why it matters**: Automated quality gates that prevent human error and enforce organizational standards.
-
-**Key topics**:
-
-- Required vs optional checks
-- Check configuration patterns
-- Failure handling and retries
-- Matrix strategy checks
+Use GitHub status checks to gate pull request merges, requiring tests, security scans, and other validations to pass before allowing merges.
 
 #### Policy-as-Code
 
-Enforce security policies, compliance, and operational standards in Kubernetes clusters via runtime admission control with Kyverno and OPA.
-
-**Why it matters**: Prevent misconfigured resources from ever being admitted to the cluster. Policy enforcement at the API server level cannot be bypassed.
-
-**Key topics**:
-
-- Kyverno policy patterns (validate, mutate, generate)
-- OPA Gatekeeper constraints
-- Local development validation
-- CI integration (policy testing)
-- Runtime deployment and monitoring
-- Multi-source policy management
+Prevent misconfigured resources from being deployed to Kubernetes with admission controllers like Kyverno and OPA.
 
 #### SLSA Provenance
 
-Generate cryptographically signed attestations. Prove build process, source code, and artifact integrity.
-
-**Why it matters**: Supply chain attacks (SolarWinds, Log4Shell) exploit build process compromise. SLSA provenance proves your builds are tamper-proof.
-
-**Key topics**:
-
-- SLSA levels (1-4)
-- Provenance generation with GitHub Actions
-- Artifact signing and verification
-- Rekor transparency log integration
+Generate signed attestations to prove build integrity and mitigate supply chain risks.
 
 #### Testing Enforcement
 
-Enforce minimum code coverage, require tests for new code, and block PRs that reduce coverage.
-
-**Why it matters**: Code without tests is code that breaks in production. Enforce testing discipline at merge time.
-
-**Key topics**:
-
-- Coverage thresholds (80%+ recommended)
-- Coverage enforcement in status checks
-- Differential coverage (new code only)
-- Test quality patterns
+Enforce minimum code coverage and require tests for new code to prevent untested code from reaching production.
 
 #### Audit & Compliance
 
-Automate audit evidence collection, compliance documentation, and attestation generation for SOC 2, ISO 27001, and PCI-DSS audits.
-
-**Why it matters**: Manual audit evidence collection is error-prone and time-consuming. Automate evidence generation to pass audits without scrambling.
-
-**Key topics**:
-
-- Evidence collection automation
-- Audit log aggregation
-- Compliance reporting
-- Attestation workflows
+Automate audit evidence collection for SOC 2, ISO 27001, and PCI-DSS to streamline compliance.
 
 ### Common Workflows
 
@@ -294,6 +229,88 @@ See [Implementation Roadmap](implementation-roadmap/index.md) for phased rollout
 ### Tags
 
 Browse all content tagged with policy-enforcement, automation, compliance, and security on the [Tags](../tags.md) page.
+
+## Automated Policy Enforcement for IaC in CI Pipelines
+
+Use CI/CD pipeline integration to proactively…
+
+Embedding automated policy enforcement into a continuous integration (CI) pipeline
+provides early detection of infrastructure drift and non-compliant configurations,
+effectively shifting compliance validation to the left. This approach transforms
+policy from a manual, after-the-fact review into a proactive, developer-centric workflow.
+
+> **Start in Non-Blocking Mode**
+>
+> A common pitfall is enabling build failures for all policies from day one.
+> This can alienate development teams by blocking legitimate work with false positives
+> or low-priority issues. Always begin in an audit-only or "non-blocking" mode
+> to build trust, gather baseline data, and fine-tune policies before enabling enforcement.
+>
+
+#### Choosing an Integration Point
+
+The first step is to determine where in the CI process the policy checks should run.
+The ideal point is early enough to provide fast feedback to the developer, but
+late enough to have a complete picture of the proposed infrastructure changes.
+For most teams, this means running checks immediately after an `IaC plan` or
+equivalent planning stage, but before any `apply` step is initiated.
+
+Integrating at the pull request (PR) stage is the most common and effective pattern.
+By triggering the policy scanner on every commit to a feature branch, feedback is
+delivered directly in the PR via status checks, comments, or annotations. This keeps
+the entire review cycle: code, peer feedback, and policy compliance, within a single,
+familiar developer workflow.
+
+#### Phasing the Policy Rollout
+
+A phased rollout strategy is critical for successful adoption. Rather than enabling
+blocking policies all at once, a gradual approach is recommended. Initially,
+policies can be run in a non-blocking or audit-only mode to gather data on
+existing non-compliance. This helps in understanding the current state and tuning
+the policies. Over time, as confidence in the policies grows, they can be
+transitioned to produce warnings and, eventually, to fail the CI build for
+critical issues.
+
+#### Structuring the Policy Codebase
+
+Treating your policies as code means they should be version-controlled in their own
+repository, separate from the infrastructure code they validate. This separation of
+concerns allows the platform or security team to manage the policy lifecycle
+independently from the application teams who consume them.
+
+A typical structure includes separate directories for policy definitions and any shared
+functions or libraries. A configuration file can be used to define policy sets, and the entire
+codebase should be version-controlled with automation for testing and publishing new versions.
+
+#### Defining Policy Sets
+
+Not all policies are created equal. Grouping policies into logical sets with clear
+purposes helps teams understand the intent and criticality of a violation.
+These sets can be categorized by their purpose, such as security, cost control,
+and best practices, with each category containing related policies.
+
+#### Handling Violations and Exceptions
+
+When a CI pipeline fails due to a policy violation, developers need a clear and
+immediate path to resolution. The error message in the CI log is the most
+critical piece of this user experience. It should be explicit, stating exactly
+which policy was violated and which resource is non-compliant. Most importantly,
+it must include clear instructions or a link to documentation on how to remediate
+the issue.
+
+No policy set is perfect, and there will always be valid reasons for exceptions.
+An exception process must be defined, but it should not be a simple "ignore" flag
+in the code. A robust process for handling exceptions is essential, and it should be well-documented and consistently followed.
+
+#### Communicating Policy Failures to Developers
+
+Feedback is most effective when delivered in-context. While failing a pipeline
+is a clear signal, it is not always the most user-friendly. Augmenting pipeline
+failures with automated PR comments can significantly improve the developer
+experience. A well-crafted bot comment can provide a summary of all violations,
+link to the exact lines of IaC code that are at fault, and offer direct links
+to remediation guides. This reduces the friction of context-switching from the
+code review tool to the CI log viewer and back.
 
 ## Branch Protection Enforcement Patterns
 
@@ -520,6 +537,123 @@ Start with **[Security Tiers](security-tiers.md)** to understand the tiered prot
 ---
 
 *Protection became immutable. Drift was detected. Remediation was automatic. Auditors found zero gaps. The controls were real.*
+
+## CI/CD Compliance Audits for Component Integrity
+
+Automate component identity and release process…
+
+Compliance audits belong in the pipeline, not in a spreadsheet reviewed after release. A CI job that verifies signatures, diffs SBOMs, and checks provenance attestations blocks a non-compliant artifact before it ships. A quarterly manual review only tells you it already shipped.
+
+This article covers component-identity and release-process audits: proving a specific artifact is what it claims to be, at the moment it moves through the pipeline.
+
+The broader discipline of collecting and reporting evidence across an entire SDLC (branch protection configs, workflow logs, approval records) is covered in [Audit & Compliance](../audit-compliance/audit-evidence.md).
+
+> **False Sense of Security from Incomplete Audits**
+>
+> A compliance step that checks one attribute (say, a signature) but ignores others (SBOM drift, provenance) still lets non-compliant releases through. Partial coverage looks like a control on a dashboard and behaves like no control at all.
+>
+
+#### Defining Component Identity Standards
+
+Component identity standards are verifiable attributes checked automatically for every library, module, and dependency:
+
+* **Source Provenance:** the component's origin resolves to an approved repository or trusted source.
+* **Version Control:** the version matches an approved scheme; unapproved or end-of-life versions are rejected.
+* **Cryptographic Signatures:** the artifact carries a valid signature confirming authenticity and integrity.
+* **License Compliance:** the declared license matches organizational policy.
+
+##### Verifying Cryptographic Signatures with Cosign
+
+A signature check in CI rejects any image that wasn't signed by the expected identity, before it reaches a deployment step:
+
+```bash
+cosign verify \
+  --certificate-identity="https://github.com/org/repo/.github/workflows/release.yml@refs/heads/main" \
+  --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+  registry.example.com/org/app:1.4.2
+```
+
+```yaml
+### .github/workflows/release.yml
+- name: Verify image signature
+  run: |
+    cosign verify \
+      --certificate-identity-regexp="^https://github.com/${{ github.repository }}/" \
+      --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+      "${IMAGE_REF}"
+```
+
+A non-zero exit from `cosign verify` fails the job. No manual sign-off step to forget, no exception to grant.
+
+##### Catching Dependency Drift with an SBOM Diff
+
+Signature checks confirm the artifact is authentic; they don't confirm what's inside it changed. Diff the current SBOM against the last approved one to catch dependency additions that skipped review:
+
+```bash
+### Generate SBOM for the current build and diff against the last release
+syft packages dir:. -o cyclonedx-json > sbom-current.json
+
+sbom-diff --old sbom-approved.json --new sbom-current.json \
+  --fail-on-added --fail-on-license-change > sbom-diff-report.json
+
+if [ "$(jq '.violations | length' sbom-diff-report.json)" -gt 0 ]; then
+  echo "SBOM drift detected: new or reclassified components require review"
+  exit 1
+fi
+```
+
+Fail the build on unreviewed additions or license changes, and require a human approval to update `sbom-approved.json` for the next baseline.
+
+#### Establishing Release Process Standards
+
+Release process standards define the sequence of operations, approvals, and checks required before deployment:
+
+* **Approval Gates:** mandatory human or automated approvals at critical stages, such as after security scans or before production.
+* **Environment Segregation:** strict separation between development, testing, staging, and production.
+* **Rollback Procedures:** defined and validated rollback strategies for every release.
+* **Audit Trails:** immutable logs of every activity, change, and approval tied to a release.
+
+##### Verifying Build Provenance Before Deployment
+
+A signed image and a clean SBOM diff still don't prove the artifact came from the expected build pipeline. Verify the SLSA provenance attestation as a gate before deployment:
+
+```yaml
+### .github/workflows/deploy.yml
+- name: Verify provenance attestation
+  run: |
+    cosign verify-attestation \
+      --type slsaprovenance \
+      --certificate-identity-regexp="^https://github.com/${{ github.repository }}/" \
+      --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+      "${IMAGE_REF}" \
+      | jq -e '.payload | @base64d | fromjson | .predicate.builder.id | test("github.com/org/repo")'
+```
+
+If the builder identity or source repository doesn't match, the `jq` assertion fails and the deploy job stops. This closes the gap that signature verification alone leaves open: a signed artifact built from the wrong source, or by the wrong workflow, still fails the gate.
+
+##### Integrating Automated Audits into CI/CD
+
+| Pipeline Stage          | Audit Focus                          | Example Tools/Practices                                                 |
+| :---------------------- | :----------------------------------- | :---------------------------------------------------------------------- |
+| **Build**               | Component identity, dependency health | Software Composition Analysis (SCA), binary attestation, package signing |
+| **Test**                | Configuration, security              | Security scans, static application security testing (SAST), policy-as-code |
+| **Release Orchestration** | Process adherence, artifact integrity | Workflow validation, digital signatures, immutable artifact storage      |
+| **Deployment**          | Environment compliance, access control | Infrastructure as Code (IaC) scanning, runtime policy enforcement        |
+
+##### Continuous Monitoring and Reporting
+
+A one-time audit setup goes stale. Feed the results of signature checks, SBOM diffs, and provenance verification into a dashboard that shows compliance status in real time and alerts on failures.
+
+Keep a searchable log for forensic review. Revisit findings on a schedule and tighten both the policies and the checks that enforce them.
+
+#### Related Reading
+
+Component-identity and release-integrity checks are one piece of a larger audit program. For evidence collection, retention, and reporting across the full SDLC:
+
+* [Audit Evidence Collection](../audit-compliance/audit-evidence.md): what to collect, how to store it, how to retrieve it for auditors
+* [Evidence Types for Audit Compliance](../audit-compliance/evidence-types.md): the six evidence categories, including SBOM archives and deployment attestations
+* [Compliance Reporting](../audit-compliance/compliance-reporting.md): audit trail reconstruction and tamper-proof storage
+* [CI Compliance Audits](../integrating-automated-compliance-audits-in-the-ci-pipeline/index.md): the workflow-structure angle - single-purpose workflows and trigger timing for continuous validation
 
 ## Implementation Roadmap
 
@@ -981,7 +1115,7 @@ Phase 2 builds on this foundation by adding CI/CD gates, SBOM generation, vulner
 
 - **[Pre-commit Security Gates](../../../pre-commit-hooks/pre-commit-hooks.md)** - Detailed hook configuration
 - **[Branch Protection Enforcement](../../../branch-protection/branch-protection.md)** - GitHub API automation
-- **[Implementation Roadmap Overview](index.md)** - Complete roadmap
+- **[Implementation Roadmap Overview](../index.md)** - Complete roadmap
 - **[Phase 2: Automation →](../phase-2/index.md)** - CI/CD gates
 
 ---
@@ -1108,7 +1242,7 @@ Phase 3 extends enforcement to runtime by controlling what can actually deploy t
 - **[SLSA Provenance](../../../slsa-provenance/slsa-provenance.md)** - Build attestation details
 - **[SBOM Generation](../../../../secure/sbom/sbom-generation.md)** - Software Bill of Materials
 - **[Vulnerability Scanning](../../../../secure/vulnerability-scanning/vulnerability-scanning.md)** - Container image scanning
-- **[Implementation Roadmap Overview](index.md)** - Complete roadmap
+- **[Implementation Roadmap Overview](../index.md)** - Complete roadmap
 - **[Phase 1: Foundation](../phase-1/index.md)** - Pre-commit and branch protection
 - **[Phase 3: Runtime →](../phase-3/index.md)** - Production policy enforcement
 
@@ -1263,7 +1397,7 @@ Phase 4 completes the implementation with audit evidence collection, compliance 
 - **[Policy-as-Code with Kyverno](../../../policy-as-code/kyverno/index.md)** - Detailed policy configuration
 - **[Pod Security Standards](../../../../secure/cloud-native/gke-hardening/runtime-security/pod-security-standards.md)** - Security context requirements
 - **[Runtime Security](../../../../secure/cloud-native/gke-hardening/runtime-security/index.md)** - Resource limits and runtime controls
-- **[Implementation Roadmap Overview](index.md)** - Complete roadmap
+- **[Implementation Roadmap Overview](../index.md)** - Complete roadmap
 - **[Phase 2: Automation](../phase-2/index.md)** - CI/CD gates
 - **[Phase 4: Advanced →](../phase-4/index.md)** - Audit evidence and compliance
 
@@ -1407,7 +1541,7 @@ With Phase 4 complete, you have:
 - **[Audit Evidence Collection](../../../audit-compliance/audit-evidence.md)** - Evidence storage details
 - **[OpenSSF Scorecard](../../../../secure/scorecard/scorecard-compliance.md)** - Scorecard configuration
 - **[SLSA Provenance](../../../slsa-provenance/slsa-provenance.md)** - Build attestation
-- **[Implementation Roadmap Overview](index.md)** - Complete roadmap
+- **[Implementation Roadmap Overview](../index.md)** - Complete roadmap
 - **[Phase 3: Runtime](../phase-3/index.md)** - Runtime enforcement
 
 ---
@@ -1793,6 +1927,188 @@ For playbook updates, questions, or incident support:
 - **Training:** Contact your security/SRE team lead
 - **Escalation:** Use the escalation phone tree in your incident response plan
 
+## Integrating Automated Compliance Audits in the CI Pipeline
+
+Implement automated compliance audits as discrete…
+
+Integrating automated compliance audits directly into the continuous integration (CI) pipeline is a foundational practice for ensuring system security and release integrity.
+By defining compliance checks in version-controlled workflows, teams can move from manual, error-prone gatekeeping to a consistent, enforceable, and transparent system that validates every commit and release candidate against established standards.
+
+!!! warning
+    An audit that doesn't block a release on failure is merely a suggestion. For critical compliance, workflows must be configured as required, blocking checks to prevent non-compliant artifacts from reaching production environments.
+
+#### Isolate Audits into Single-Purpose Workflows
+
+Instead of a single, monolithic validation script, effective compliance automation relies on creating discrete, single-purpose audit workflows. This approach, where each workflow addresses a specific compliance concern, offers greater clarity, easier maintenance, and more precise failure analysis.
+For example, a `release-check.yml` can focus solely on the mechanics of a release, while a separate `identity-check.yml` can verify the integrity of the artifacts themselves.
+This modularity allows for targeted execution and makes the system more adaptable as new compliance requirements emerge.
+
+#### Define Triggers for Continuous Validation
+
+Automated audits should be triggered by specific events in the development
+lifecycle to provide feedback at the right moment. For example, running audits
+during development and integration provides immediate feedback to developers,
+catching issues early and acting as a gatekeeper for code integration.
+Finally, triggering audits as part of the release process serves as a final
+verification step, ensuring that what is being released is exactly what has
+been tested and approved. This multi-layered approach ensures compliance is
+checked continuously, not just at the final stage.
+
+#### Audit the Release Process Itself
+
+A critical but often overlooked area for automation is the release process
+itself. A dedicated release process compliance audit codifies the rules for
+creating a valid release. This workflow can enforce policies that are difficult to monitor manually, such as rules governing release tagging, branch management, and versioning.
+This prevents accidental or unauthorized releases and ensures a consistent, auditable release history.
+
+#### Verify Component Identity and Provenance
+
+In a complex software supply chain, you must be able to verify that every
+component is exactly what it purports to be. A component identity compliance
+audit automates this verification. This type of workflow is designed to confirm
+the integrity and origin of software artifacts produced by the build system.
+It can verify the integrity and origin of software artifacts, for example by checking signatures, metadata, and artifact attributes. This practice is a powerful defense
+against substitution attacks and helps secure the software supply chain from
+the inside.
+
+#### Use Blocking Checks to Enforce Policy
+
+For compliance automation to be effective, it must have teeth. Audits should be configured as blocking checks within the CI system. If a pull request fails a component identity scan or a release tag does not conform to the established process, the pipeline must fail.
+This hard failure is not an inconvenience; it is the core mechanism of enforcement. It makes compliance non-negotiable and transforms security policies from recommendations into requirements that are programmatically enforced.
+
+#### Compare Audit Types for Focused Coverage
+
+Different audit workflows serve distinct but complementary purposes. Understanding their roles can help teams prioritize and implement the right checks for their threat model.
+
+| Audit Type | Purpose | Typical Checks |
+| :--- | :--- | :--- |
+| **Release Process Compliance** | Ensures the release procedure itself follows established rules. | Tag format validation, branch source verification, release note presence, changelog consistency. |
+| **Component Identity Compliance** | Verifies the integrity and origin of software components. | Cryptographic signature checks, dependency hash validation, build metadata verification, artifact name standardization. |
+
+By implementing a combination of these focused audits, teams can build a robust, multi-layered defense that secures both the process and the product of their development lifecycle.
+
+#### Related
+
+- [CI/CD Compliance Audits for Component Integrity](../ci-cd-compliance-audits-for-component-integrity/index.md) - Component-identity specifics: signature verification, SBOM diffing, and provenance attestation checks for a single artifact
+- [Audit Evidence Collection](../audit-compliance/audit-evidence.md) - The broader discipline of collecting and retaining evidence across the full SDLC, not just at the CI gate
+
+## Migrating From Data Dumps to Stream-Based Assets
+
+A practice guide for migrating from…
+
+Migrating from raw data dumps to a stream-based asset production model requires
+careful coordination of consumers and adherence to strict labeling policies
+for migration tracking. This transition is not merely a technical change but a
+shift in how data is produced, consumed, and managed, demanding a clear strategy
+for phasing out legacy systems while maintaining service continuity for all
+dependent clients.
+
+> **Labeling Must Reflect Reality, Not Intent**
+>
+> A migration-tracking label is only effective if it is applied *after* a
+> component has been fully migrated to the new system, not when the intention
+> to migrate is announced. Applying labels prematurely creates a dishonest
+> tracking system, leading to a false sense of completion and making it
+> impossible to determine which systems have genuinely completed the
+> transition.
+>
+
+#### Establish a Strict Labeling Policy for Migration Tracking
+
+A fundamental requirement for a successful migration is a clear and verifiable
+tracking mechanism. A labeling system applied to service and workflow manifests
+serves this purpose, but its integrity is paramount. The chosen label, such as
+`example.com/migrated`, must be governed by a strict, automated policy.
+In a key migration project, this policy was enforced by an admission controller
+that would reject any manifest attempting to apply the label to a component
+that did not declare its outputs as asset streams.
+
+This "show, don't tell" approach ensures the label represents a ground-truth
+state, not an aspirational one. It prevents teams from marking their components
+as "migrated" before the work is complete, providing an honest and reliable
+dataset for tracking the overall progress of the migration initiative. Such a
+policy makes the labeled set a trustworthy source for dashboards and reports,
+accurately reflecting which parts of the ecosystem are producing the new
+stream-based assets versus those still reliant on legacy data dumps.
+
+#### Coordinate with Consumers for a Staged Migration
+
+Large-scale data migrations cannot be executed in a single, atomic change. They
+require careful coordination with all consumers of the data. A staged approach,
+where consumers are migrated one by one or in groups, is often the most
+practical path. During a recent transition from a legacy directory information
+system, the primary internal command-line tool was the first and only consumer
+to be migrated. Once this tool was confirmed to be reading from the new asset
+streams, the old raw data dumps it previously consumed
+(`legacy-system/groups.json` and `legacy-system/users.json`) could be safely
+removed.
+
+However, other services, such as an identity resolution service, may have their
+own dependencies and migration timelines. Forcing all consumers to migrate
+simultaneously creates unnecessary risk and pressure. The migration plan must
+account for these differences, allowing some services to continue consuming
+older data formats for a limited time while others move to the new model. This
+requires clear communication channels and a shared understanding of the
+timeline and dependencies across all affected teams.
+
+#### Implement a Dual-Publishing Strategy
+
+To support a staged consumer migration, a dual-publishing strategy is often
+necessary. This involves the data producer publishing data in both the old and
+new formats simultaneously. For example, while the new asset streams were being
+published for the newly migrated CLI tool, a critical transitional data file
+(`memberships.json`) was still being written to a shared volume. This file was
+not published as a formal data bus artifact but existed solely for the benefit
+of the legacy identity resolution service.
+
+This transitional file remains a stable, unchanging contract until the last
+consumer depending on it can be migrated. Its structure is frozen, and its
+existence is a known, managed part of the migration plan. While it may seem
+like a duplication of effort, this dual-publishing model is a crucial bridge
+that allows downstream teams to migrate at their own pace without disrupting
+their services. It decouples the producer's evolution from the consumers'
+release cycles.
+
+| Component                  | Status         | Data Source         | Notes                                             |
+| -------------------------- | -------------- | ------------------- | ------------------------------------------------- |
+| Internal CLI Tool          | Migrated       | Asset Streams       | No longer consumes legacy data dumps.             |
+| Identity Resolution Service| In Progress    | Transitional File   | Continues to read the `memberships.json` file.     |
+| Legacy Data Dumps          | Partially Deprecated | N/A           | `groups.json` and `users.json` have been removed. |
+| New Asset Streams          | Live           | Stream Producer     | The primary source of truth for new consumers.    |
+
+#### Validate and Verify Before Deprecating Old Systems
+
+Before any part of a legacy system is turned off, the changes must be rigorously
+validated. Simply hoping for the best is not a strategy. In the directory system
+migration, the removal of the old data dumps and the application of the
+`example.com/migrated` label were verified against a live operations admission
+controller using a server-side dry-run. This allowed the development team to
+confirm that the proposed changes would be accepted by the production
+environment's policy enforcement engine without actually deploying them.
+
+This step is critical for preventing configuration-related outages. A dry-run
+can catch policy violations, incorrect schema declarations, or other issues
+that would otherwise only surface during a live deployment. It provides a high
+degree of confidence that the change is both safe and compliant with the
+established rules of the ecosystem.
+
+#### Deprecate Legacy Dumps Incrementally
+
+With consumers migrated and changes validated, the final step is to begin
+deprecating the legacy data dumps. This should be done incrementally, removing
+only those artifacts that are no longer in use. After the internal CLI tool was
+migrated, the `groups.json` and `users.json` files were promptly removed. This
+act of cleaning up immediately after a dependency is cut reduces the surface
+area of the legacy system and prevents new, unauthorized consumers from taking a
+dependency on data that is marked for deletion.
+
+A test was added to the codebase to assert that these specific files were
+absent, while also asserting that the transitional `memberships.json` file
+remained. This automated check ensures that the system's state does not regress
+and that the legacy artifacts do not reappear by accident. This incremental
+cleanup, backed by tests, makes the migration process a series of small,
+manageable, and safe steps rather than a single, high-risk event.
+
 ## Policy-as-Code: End-to-End Enforcement
 
 Enforce security and compliance policies across…
@@ -1808,8 +2124,8 @@ graph LR
     A[Local Development] -->|Push Code| B[CI Pipeline]
     B -->|Deploy| C[Runtime Admission]
 
-    A -->|policy-platform container| A1[Kyverno CLI]
-    B -->|policy-platform container| B1[Kyverno CLI]
+    A -->|policy-toolkit container| A1[Kyverno CLI]
+    B -->|policy-toolkit container| B1[Kyverno CLI]
     C -->|Kyverno controller| C1[Admission Webhook]
 
     %% Ghostty Hardcore Theme
@@ -1850,8 +2166,8 @@ Policies originate from version-controlled repositories:
 
 ```mermaid
 graph TD
-    SP[security-policy repo] -->|OCI container| PP[policy-platform]
-    DP[devops-policy repo] -->|OCI container| PP
+    SP[security-rules repo] -->|OCI container| PP[policy-toolkit]
+    DP[ops-rules repo] -->|OCI container| PP
     KC[Kyverno curated policies] -->|OCI container| PP
 
     PP -->|Container image| L[Local Dev]
@@ -1868,19 +2184,19 @@ graph TD
 
 ##### Policy Aggregation
 
-The policy-platform container aggregates policies from multiple sources:
+The policy-toolkit container aggregates policies from multiple sources:
 
 **Dockerfile (multi-stage build)**:
 
 ```dockerfile
-FROM security-policy-repo:main AS security_policy_repo
-FROM devops-policy-repo:main AS devops_policy_repo
+FROM security-rules-repo:main AS security_rules_repo
+FROM ops-rules-repo:main AS ops_rules_repo
 
 FROM alpine:3.24
 RUN apk add helm kyverno pluto spectral
 
-COPY --from=security_policy_repo /repos/security-policy/ /repos/security-policy/
-COPY --from=devops_policy_repo /repos/devops-policy/ /repos/devops-policy/
+COPY --from=security_rules_repo /repos/security-rules/ /repos/security-rules/
+COPY --from=ops_rules_repo /repos/ops-rules/ /repos/ops-rules/
 ```
 
 **Result**: Single container with all policies, ready to run anywhere.
@@ -1894,8 +2210,8 @@ COPY --from=devops_policy_repo /repos/devops-policy/ /repos/devops-policy/
 Developer runs policy checks before commit:
 
 ```bash
-docker run policy-platform:latest \
-  kyverno apply /repos/security-policy/policies.yaml \
+docker run policy-toolkit:latest \
+  kyverno apply /repos/security-rules/policies.yaml \
   --resource my-deployment.yaml
 ```
 
@@ -1912,10 +2228,10 @@ Automated validation in every pull request:
 ```yaml
 steps:
   - name: Validate Security Policy
-    image: policy-platform:latest
+    image: policy-toolkit:latest
     script:
-      - kyverno apply security-policy.yaml --resource app.yaml
-      - kyverno apply devops-policy.yaml --resource app.yaml
+      - kyverno apply security-rules.yaml --resource app.yaml
+      - kyverno apply ops-rules.yaml --resource app.yaml
 ```
 
 **Benefits**:
@@ -1965,7 +2281,7 @@ This section covers complete policy-as-code implementation:
 2. **[CI Integration](ci-integration/index.md)** - Automated validation in pipelines
 3. **[Runtime Deployment](runtime-deployment/index.md)** - Kyverno admission control
 4. **[Multi-Source Policies](multi-source-policies/index.md)** - Aggregating policy repositories
-5. **[Policy Packaging](policy-packaging/index.md)** - Building the policy-platform container
+5. **[Policy Packaging](policy-packaging/index.md)** - Building the policy-toolkit container
 6. **[Operations](operations/index.md)** - Day-to-day policy management
 
 ---
@@ -1989,8 +2305,8 @@ This section covers complete policy-as-code implementation:
 **Step 1**: Run policies locally
 
 ```bash
-docker run policy-platform:latest \
-  kyverno apply /repos/security-policy/ \
+docker run policy-toolkit:latest \
+  kyverno apply /repos/security-rules/ \
   --resource deployment.yaml
 ```
 
@@ -1998,9 +2314,9 @@ docker run policy-platform:latest \
 
 ```yaml
 - name: Policy Check
-  image: policy-platform:latest
+  image: policy-toolkit:latest
   script:
-    - kyverno apply /repos/security-policy/ --resource app.yaml
+    - kyverno apply /repos/security-rules/ --resource app.yaml
 ```
 
 **Step 3**: Deploy Kyverno to cluster
@@ -2047,7 +2363,7 @@ Local (warn) → CI (fail) → Runtime (block).
 ##### 4. Separation of Concerns
 
 - **Policy repos**: Define rules
-- **Policy-platform**: Package and distribute
+- **Policy-toolkit**: Package and distribute
 - **Kyverno**: Enforce at runtime
 
 ---
@@ -2071,7 +2387,7 @@ Block non-compliant code at merge time. Same container as local dev, zero config
 
 #### Overview
 
-CI integration enforces policies automatically in every pull request using the **same policy-platform container** developers run locally.
+CI integration enforces policies automatically in every pull request using the **same policy-toolkit container** developers run locally.
 
 ```mermaid
 graph LR
@@ -2108,7 +2424,7 @@ Policy validation is environment-specific. Detect target environment from branch
 ##          # Pull Request - check destination branch
           case $BITBUCKET_PR_DESTINATION_BRANCH in
             "development") ENVIRONMENT="dev" ;;
-            "qac")         ENVIRONMENT="qac" ;;
+            "qa")          ENVIRONMENT="qa" ;;
             "staging")     ENVIRONMENT="stg" ;;
             "production")  ENVIRONMENT="prd" ;;
             *)
@@ -2120,7 +2436,7 @@ Policy validation is environment-specific. Detect target environment from branch
 ##          # Direct push - check current branch
           case $BITBUCKET_BRANCH in
             "development") ENVIRONMENT="dev" ;;
-            "qac")         ENVIRONMENT="qac" ;;
+            "qa")          ENVIRONMENT="qa" ;;
             "staging")     ENVIRONMENT="stg" ;;
             "production")  ENVIRONMENT="prd" ;;
           esac
@@ -2146,20 +2462,20 @@ Validate Helm values against schemas **before** rendering manifests:
 ```yaml
 - step:
     name: Lint Values Against Schema
-    image: policy-platform:latest
+    image: policy-toolkit:latest
     script:
       - source environment.sh
       - |
 ##        # Merge base values + environment values
         yq eval-all 'select(fileIndex == 0) * select(fileIndex == 1)' \
-          /repos/backend-applications/charts/backend-app/values.yaml \
+          /repos/service-charts/charts/backend-app/values.yaml \
           ./cd/values.${ENVIRONMENT}.yaml \
         > combined_values.yaml
 
       - |
 ##        # Validate merged values against schema
         spectral lint \
-          -r /repos/backend-applications/.spectral.yaml \
+          -r /repos/service-charts/.spectral.yaml \
           combined_values.yaml
 ```
 
@@ -2180,30 +2496,30 @@ Render environment-specific manifests:
 ```yaml
 - step:
     name: Build Environment Manifests
-    image: policy-platform:latest
+    image: policy-toolkit:latest
     script:
       - source environment.sh
       - |
 ##        # Define chart paths
-        sec_pol_chart=/repos/security-policy/charts/security-policy
-        dev_pol_chart=/repos/devops-policy/charts/devops-policy
-        be_apps_chart=/repos/backend-applications/charts/backend-applications
+        sec_pol_chart=/repos/security-rules/charts/security-rules
+        dev_pol_chart=/repos/ops-rules/charts/ops-rules
+        be_apps_chart=/repos/service-charts/charts/service-charts
 
       - |
 ##        # Render DevOps policies
-        helm template devops-policy ${dev_pol_chart} \
+        helm template ops-rules ${dev_pol_chart} \
           -f ${dev_pol_chart}/values.yaml \
-          -f /repos/devops-policy/cd/values.yaml \
-          -f /repos/devops-policy/cd/${ENVIRONMENT}/values.yaml \
-        > devops-policy.yaml
+          -f /repos/ops-rules/cd/values.yaml \
+          -f /repos/ops-rules/cd/${ENVIRONMENT}/values.yaml \
+        > ops-rules.yaml
 
       - |
 ##        # Render Security policies
-        helm template security-policy ${sec_pol_chart} \
+        helm template security-rules ${sec_pol_chart} \
           -f ${sec_pol_chart}/values.yaml \
-          -f /repos/security-policy/cd/values.yaml \
-          -f /repos/security-policy/cd/${ENVIRONMENT}/values.yaml \
-        > security-policy.yaml
+          -f /repos/security-rules/cd/values.yaml \
+          -f /repos/security-rules/cd/${ENVIRONMENT}/values.yaml \
+        > security-rules.yaml
 
       - |
 ##        # Render application manifests
@@ -2213,15 +2529,15 @@ Render environment-specific manifests:
         > backend-app.yaml
 
     artifacts:
-      - devops-policy.yaml
-      - security-policy.yaml
+      - ops-rules.yaml
+      - security-rules.yaml
       - backend-app.yaml
 ```
 
 **Three artifact types**:
 
-1. **security-policy.yaml** for Security rules (resource limits, image policies, etc.)
-2. **devops-policy.yaml** for Operational rules (labels, annotations, naming)
+1. **security-rules.yaml** for Security rules (resource limits, image policies, etc.)
+2. **ops-rules.yaml** for Operational rules (labels, annotations, naming)
 3. **backend-app.yaml** for Application manifests to validate
 
 ---
@@ -2234,12 +2550,12 @@ Validate against DevOps and Security policies **in parallel**:
 - parallel:
     steps:
       - step:
-          name: Validate DevOps Policy
-          image: policy-platform:latest
+          name: Validate Ops Rules
+          image: policy-toolkit:latest
           script:
             - |
 ##              # Generate policy report
-              kyverno apply devops-policy.yaml \
+              kyverno apply ops-rules.yaml \
                 --resource backend-app.yaml \
                 --output mutated-resources \
                 --policy-report \
@@ -2255,14 +2571,14 @@ Validate against DevOps and Security policies **in parallel**:
 
             - |
 ##              # Display summary
-              kyverno apply devops-policy.yaml \
+              kyverno apply ops-rules.yaml \
                 --resource backend-app.yaml \
                 --output mutated-resources \
                 --remove-color
 
             - |
 ##              # Display detailed results table
-              kyverno apply devops-policy.yaml \
+              kyverno apply ops-rules.yaml \
                 --resource backend-app.yaml \
                 --output mutated-resources \
                 -t --detailed-results \
@@ -2272,10 +2588,10 @@ Validate against DevOps and Security policies **in parallel**:
 
       - step:
           name: Validate Security Policy
-          image: policy-platform:latest
+          image: policy-toolkit:latest
           script:
             - |
-              kyverno apply security-policy.yaml \
+              kyverno apply security-rules.yaml \
                 --resource backend-app.yaml \
                 --output mutated-resources \
                 --policy-report \
@@ -2287,12 +2603,12 @@ Validate against DevOps and Security policies **in parallel**:
                 | { echo '---'; cat; } \
               > policy-report.yaml
 
-            - kyverno apply security-policy.yaml \
+            - kyverno apply security-rules.yaml \
                 --resource backend-app.yaml \
                 --output mutated-resources \
                 --remove-color
 
-            - kyverno apply security-policy.yaml \
+            - kyverno apply security-rules.yaml \
                 --resource backend-app.yaml \
                 --output mutated-resources \
                 -t --detailed-results \
@@ -2316,7 +2632,7 @@ Full pipeline showing all stages:
 
 ```yaml
 image:
-  name: policy-platform:main
+  name: policy-toolkit:main
   username: _json_key
   password: "$GCLOUD_API_KEYFILE"
 
@@ -2330,7 +2646,7 @@ pipelines:
             - |
               case $BITBUCKET_PR_DESTINATION_BRANCH in
                 "development") ENVIRONMENT="dev" ;;
-                "qac")         ENVIRONMENT="qac" ;;
+                "qa")          ENVIRONMENT="qa" ;;
                 "staging")     ENVIRONMENT="stg" ;;
                 "production")  ENVIRONMENT="prd" ;;
                 *)
@@ -2348,10 +2664,10 @@ pipelines:
           script:
             - source environment.sh
             - yq eval-all 'select(fileIndex == 0) * select(fileIndex == 1)' \
-                /repos/backend-applications/charts/backend-app/values.yaml \
+                /repos/service-charts/charts/backend-app/values.yaml \
                 ./cd/values.${ENVIRONMENT}.yaml \
               > combined_values.yaml
-            - spectral lint -r /repos/backend-applications/.spectral.yaml \
+            - spectral lint -r /repos/service-charts/.spectral.yaml \
                 combined_values.yaml
 
 ##      # Stage 3: Render manifests
@@ -2359,40 +2675,40 @@ pipelines:
           name: Build Manifests
           script:
             - source environment.sh
-            - helm template devops-policy \
-                /repos/devops-policy/charts/devops-policy \
-                -f /repos/devops-policy/charts/devops-policy/values.yaml \
-                -f /repos/devops-policy/cd/${ENVIRONMENT}/values.yaml \
-              > devops-policy.yaml
-            - helm template security-policy \
-                /repos/security-policy/charts/security-policy \
-                -f /repos/security-policy/charts/security-policy/values.yaml \
-                -f /repos/security-policy/cd/${ENVIRONMENT}/values.yaml \
-              > security-policy.yaml
+            - helm template ops-rules \
+                /repos/ops-rules/charts/ops-rules \
+                -f /repos/ops-rules/charts/ops-rules/values.yaml \
+                -f /repos/ops-rules/cd/${ENVIRONMENT}/values.yaml \
+              > ops-rules.yaml
+            - helm template security-rules \
+                /repos/security-rules/charts/security-rules \
+                -f /repos/security-rules/charts/security-rules/values.yaml \
+                -f /repos/security-rules/cd/${ENVIRONMENT}/values.yaml \
+              > security-rules.yaml
             - helm template backend-app \
-                /repos/backend-applications/charts/backend-app \
-                -f /repos/backend-applications/charts/backend-app/values.yaml \
+                /repos/service-charts/charts/backend-app \
+                -f /repos/service-charts/charts/backend-app/values.yaml \
                 -f ./cd/values.${ENVIRONMENT}.yaml \
               > backend-app.yaml
           artifacts:
-            - devops-policy.yaml
-            - security-policy.yaml
+            - ops-rules.yaml
+            - security-rules.yaml
             - backend-app.yaml
 
 ##      # Stage 4: Validate policies (parallel)
       - parallel:
           steps:
             - step:
-                name: DevOps Policy
+                name: Ops Rules
                 script:
-                  - kyverno apply devops-policy.yaml \
+                  - kyverno apply ops-rules.yaml \
                       --resource backend-app.yaml \
                       --policy-report --audit-warn \
                     > tmp-report.yaml
-                  - kyverno apply devops-policy.yaml \
+                  - kyverno apply ops-rules.yaml \
                       --resource backend-app.yaml \
                       --remove-color
-                  - kyverno apply devops-policy.yaml \
+                  - kyverno apply ops-rules.yaml \
                       --resource backend-app.yaml \
                       -t --detailed-results --remove-color
                 artifacts:
@@ -2401,14 +2717,14 @@ pipelines:
             - step:
                 name: Security Policy
                 script:
-                  - kyverno apply security-policy.yaml \
+                  - kyverno apply security-rules.yaml \
                       --resource backend-app.yaml \
                       --policy-report --audit-warn \
                     > tmp-report.yaml
-                  - kyverno apply security-policy.yaml \
+                  - kyverno apply security-rules.yaml \
                       --resource backend-app.yaml \
                       --remove-color
-                  - kyverno apply security-policy.yaml \
+                  - kyverno apply security-rules.yaml \
                       --resource backend-app.yaml \
                       -t --detailed-results --remove-color
                 artifacts:
@@ -2906,7 +3222,7 @@ done
 #### Related Resources
 
 - **[Kyverno Templates Overview](../index.md)** - Back to Kyverno templates
-- **[Template Library Overview](../index.md)** - Back to main template library
+- **[Template Library Overview](../../index.md)** - Back to main template library
 
 ### Kyverno Image Validation Templates
 
@@ -3038,7 +3354,7 @@ kubectl get clusterpolicy -w
 - **[Kyverno Labels →](../labels.md)** - Mandatory metadata enforcement
 - **[Kyverno Pod Security →](../pod-security/standards.md)** - Security contexts and capabilities
 - **[Kyverno Resource Limits →](../resource/limits.md)** - CPU and memory enforcement
-- **[Template Library Overview →](../index.md)** - Back to main page
+- **[Template Library Overview →](../../index.md)** - Back to main page
 
 ---
 
@@ -3592,7 +3908,7 @@ Replace deprecated PSPs with Kyverno policies:
 
 - [Kyverno Templates Overview](../index.md)
 - [Kyverno Network Security](../network/index.md)
-- [OPA Pod Security Templates](../pod-security/index.md)
+- [OPA Pod Security Templates](../../opa/pod-security/index.md)
 
 ### Kyverno Policy Templates
 
@@ -3786,7 +4102,7 @@ Every template includes a customization table:
 - **[JMESPath Patterns →](../jmespath/patterns.md)** - Advanced Kyverno pattern examples
 - **[OPA Templates →](../opa/index.md)** - Gatekeeper constraint templates
 - **[Decision Guide →](../decision-guide.md)** - OPA vs Kyverno selection guide
-- **[Template Library Overview →](index.md)** - Back to main page
+- **[Template Library Overview →](../index.md)** - Back to main page
 
 ### Kyverno Resource Governance Templates
 
@@ -4028,7 +4344,7 @@ Use resource policies to reduce cloud infrastructure costs:
 
 - [Kyverno Templates Overview](../index.md)
 - [Kyverno Pod Security](../pod-security/index.md)
-- [OPA Resource Governance](../resource/index.md)
+- [OPA Resource Governance](../../opa/resource/index.md)
 
 ### Local Development with Policy-as-Code
 
@@ -4036,7 +4352,7 @@ Run the same policy validation locally that runs in CI. Catch issues in seconds,
 
 #### Overview
 
-The policy-platform container includes all tools needed for local policy validation:
+The policy-toolkit container includes all tools needed for local policy validation:
 
 - **Kyverno CLI** - Policy validation and testing
 - **Pluto** - Deprecated API detection
@@ -4055,12 +4371,12 @@ The policy-platform container includes all tools needed for local policy validat
 
 ##### What's Inside
 
-The policy-platform container is a multi-stage build that aggregates policies from multiple repositories:
+The policy-toolkit container is a multi-stage build that aggregates policies from multiple repositories:
 
 ```dockerfile
 ### Pull policy repositories as OCI containers
-FROM security-policy-repo:main AS security_policy_repo
-FROM devops-policy-repo:main AS devops_policy_repo
+FROM security-rules-repo:main AS security_rules_repo
+FROM ops-rules-repo:main AS ops_rules_repo
 
 ### Alpine base with all tools
 FROM alpine:3.24
@@ -4075,8 +4391,8 @@ RUN curl -sSL https://github.com/FairwindsOps/pluto/releases/download/v5.21.1/pl
   | tar xz -C /usr/local/bin
 
 ### Copy policies from dependent containers
-COPY --from=security_policy_repo /repos/security-policy/ /repos/security-policy/
-COPY --from=devops_policy_repo /repos/devops-policy/ /repos/devops-policy/
+COPY --from=security_rules_repo /repos/security-rules/ /repos/security-rules/
+COPY --from=ops_rules_repo /repos/ops-rules/ /repos/ops-rules/
 
 WORKDIR /repos
 ```
@@ -4094,8 +4410,8 @@ Validate a Kubernetes manifest against all policies:
 ```bash
 docker run --rm \
   -v $(pwd):/workspace \
-  policy-platform:latest \
-  kyverno apply /repos/security-policy/ \
+  policy-toolkit:latest \
+  kyverno apply /repos/security-rules/ \
   --resource /workspace/deployment.yaml
 ```
 
@@ -4116,8 +4432,8 @@ All resources passed policy validation!
 ##### Validation Failure Example
 
 ```bash
-$ docker run --rm -v $(pwd):/workspace policy-platform:latest \
-  kyverno apply /repos/security-policy/ \
+$ docker run --rm -v $(pwd):/workspace policy-toolkit:latest \
+  kyverno apply /repos/security-rules/ \
   --resource /workspace/bad-deployment.yaml
 
 fail: 2/12
@@ -4144,7 +4460,7 @@ Real-world Helm charts need environment-specific values:
 ### Render chart for staging environment
 docker run --rm \
   -v $(pwd):/workspace \
-  policy-platform:latest \
+  policy-toolkit:latest \
   helm template my-app /workspace/charts/my-app \
     -f /workspace/charts/my-app/values.yaml \
     -f /workspace/cd/staging/values.yaml \
@@ -4153,8 +4469,8 @@ docker run --rm \
 ### Validate rendered manifests
 docker run --rm \
   -v $(pwd):/workspace \
-  policy-platform:latest \
-  kyverno apply /repos/security-policy/ \
+  policy-toolkit:latest \
+  kyverno apply /repos/security-rules/ \
     --resource /workspace/staging-manifests.yaml
 ```
 
@@ -4165,19 +4481,19 @@ docker run --rm \
 Validate across all environments before pushing:
 
 ```bash
-for env in dev qac stg prd; do
+for env in dev qa stg prd; do
   echo "Validating ${env} environment..."
 
 ##  # Render manifests
-  docker run --rm -v $(pwd):/workspace policy-platform:latest \
+  docker run --rm -v $(pwd):/workspace policy-toolkit:latest \
     helm template app /workspace/charts/app \
       -f /workspace/charts/app/values.yaml \
       -f /workspace/cd/${env}/values.yaml \
     > ${env}-manifests.yaml
 
 ##  # Validate policies
-  docker run --rm -v $(pwd):/workspace policy-platform:latest \
-    kyverno apply /repos/security-policy/ \
+  docker run --rm -v $(pwd):/workspace policy-toolkit:latest \
+    kyverno apply /repos/security-rules/ \
       --resource /workspace/${env}-manifests.yaml \
       --audit-warn
 done
@@ -4203,12 +4519,12 @@ Real-world policy management requires aggregating policies from different teams 
 
 ```mermaid
 graph TD
-    SP[security-policy repo] -->|OCI container| MS[Multi-stage Build]
-    DP[devops-policy repo] -->|OCI container| MS
+    SP[security-rules repo] -->|OCI container| MS[Multi-stage Build]
+    DP[ops-rules repo] -->|OCI container| MS
     KC[Kyverno curated] -->|OCI container| MS
     APP[Application repo] -->|OCI container| MS
 
-    MS -->|Single image| PP[policy-platform:latest]
+    MS -->|Single image| PP[policy-toolkit:latest]
 
     PP -->|Contains all policies| OUT[Unified Enforcement]
 
@@ -4234,18 +4550,18 @@ graph TD
 
 Each policy repository builds its own container:
 
-**security-policy repo Dockerfile**:
+**security-rules repo Dockerfile**:
 
 ```dockerfile
 FROM scratch
-COPY . /repos/security-policy/
+COPY . /repos/security-rules/
 ```
 
 **Build and push**:
 
 ```bash
-docker build -t security-policy-repo:main .
-docker push europe-west6-docker.pkg.dev/ops/charts/security-policy-repo:main
+docker build -t security-rules-repo:main .
+docker push europe-west6-docker.pkg.dev/ops/charts/security-rules-repo:main
 ```
 
 **Result**: Policies packaged as artifact, versioned, and distributed via registry.
@@ -4256,20 +4572,20 @@ docker push europe-west6-docker.pkg.dev/ops/charts/security-policy-repo:main
 
 ##### Aggregating Policy Sources
 
-The policy-platform Dockerfile uses multi-stage builds to pull all policy sources:
+The policy-toolkit Dockerfile uses multi-stage builds to pull all policy sources:
 
 ```dockerfile
 ### Stage 1: Pull DevOps policies
-FROM europe-west6-docker.pkg.dev/ops/charts/devops-policy-repo:main AS devops_policy_repo
+FROM europe-west6-docker.pkg.dev/ops/charts/ops-rules-repo:main AS ops_rules_repo
 
 ### Stage 2: Pull Security policies
-FROM europe-west6-docker.pkg.dev/ops/charts/security-policy-repo:main AS security_policy_repo
+FROM europe-west6-docker.pkg.dev/ops/charts/security-rules-repo:main AS security_rules_repo
 
 ### Stage 3: Pull Application-specific policies
-FROM europe-west6-docker.pkg.dev/ops/charts/backend-applications-repo:main AS backend_applications_repo
+FROM europe-west6-docker.pkg.dev/ops/charts/service-charts-repo:main AS service_charts_repo
 
 ### Final stage: Combine everything
-FROM alpine:3.24.1
+FROM alpine:3.24.4
 
 ### Install policy tools
 RUN apk add --no-cache \
@@ -4299,9 +4615,9 @@ RUN mkdir -p ./bin/spectral && \
     cp ./bin/spectral/spectral /usr/local/bin/
 
 ### Copy all policy repositories
-COPY --from=devops_policy_repo /repos/devops-policy/ /repos/devops-policy/
-COPY --from=security_policy_repo /repos/security-policy/ /repos/security-policy/
-COPY --from=backend_applications_repo /repos/backend-applications/ /repos/backend-applications/
+COPY --from=ops_rules_repo /repos/ops-rules/ /repos/ops-rules/
+COPY --from=security_rules_repo /repos/security-rules/ /repos/security-rules/
+COPY --from=service_charts_repo /repos/service-charts/ /repos/service-charts/
 
 WORKDIR /repos
 ```
@@ -4312,14 +4628,14 @@ WORKDIR /repos
 
 #### Policy Repository Organization
 
-##### Security Policy Repository
+##### Security Rules Repository
 
 **Directory structure**:
 
 ```text
-security-policy/
+security-rules/
 ├── charts/
-│   └── security-policy/
+│   └── security-rules/
 │       ├── Chart.yaml
 │       ├── values.yaml
 │       └── templates/
@@ -4331,7 +4647,7 @@ security-policy/
 ├── cd/
 │   ├── values.yaml          # Common values
 │   ├── dev/values.yaml      # Dev overrides
-│   ├── qac/values.yaml
+│   ├── qa/values.yaml
 │   ├── stg/values.yaml
 │   └── prd/values.yaml
 └── Dockerfile               # Build repo as OCI container
@@ -4372,14 +4688,14 @@ spec:
                         cpu: "?*"
 ```
 
-##### DevOps Policy Repository
+##### Ops Rules Repository
 
 **Focus**: Operational best practices
 
 ```text
-devops-policy/
+ops-rules/
 ├── charts/
-│   └── devops-policy/
+│   └── ops-rules/
 │       └── templates/
 │           ├── require-labels.yaml         # Standard labels
 │           ├── require-annotations.yaml    # Ownership metadata
@@ -4420,7 +4736,7 @@ spec:
 
 > **Separation of Concerns**
 >
-> Security team owns security-policy repo. DevOps team owns devops-policy repo. Each team maintains their domain independently.
+> Security team owns security-rules repo. DevOps team owns ops-rules repo. Each team maintains their domain independently.
 >
 
 ##### Application-Specific Policies
@@ -4428,9 +4744,9 @@ spec:
 **Focus**: Application Helm chart schemas and configurations
 
 ```text
-backend-applications/
+service-charts/
 ├── charts/
-│   └── backend-applications/
+│   └── service-charts/
 │       ├── values.yaml
 │       └── ...
 ├── .spectral.yaml           # Values schema validation
@@ -4470,7 +4786,7 @@ rules:
 
 - **[Policy Management](policy-management.md)** - Rendering, versioning, and discovery
 - **[Testing and Operations](testing-and-operations.md)** - Testing multi-source policies
-- **[Policy Packaging](../policy-packaging/index.md)** - Build the policy-platform container
+- **[Policy Packaging](../policy-packaging/index.md)** - Build the policy-toolkit container
 
 ### OPA Image Security Templates
 
@@ -4747,7 +5063,7 @@ Transition existing workloads to use digests:
 
 - [OPA Templates Overview](../index.md)
 - [OPA Pod Security](../pod-security/index.md)
-- [Kyverno Image Validation](../image/index.md)
+- [Kyverno Image Validation](../../kyverno/image/index.md)
 
 ### OPA Pod Security Templates
 
@@ -5067,7 +5383,7 @@ Transition existing workloads to secure configurations:
 
 - [OPA Templates Overview](../index.md)
 - [OPA RBAC Policies](../rbac/index.md)
-- [Kyverno Pod Security Templates](../pod-security/index.md)
+- [Kyverno Pod Security Templates](../../kyverno/pod-security/index.md)
 
 ### OPA Policy Templates
 
@@ -5350,7 +5666,7 @@ See **[Privilege Escalation Prevention →](pod-security/escalation.md#rego_unit
 - **[Decision Guide →](../decision-guide.md)** - OPA vs Kyverno selection criteria
 - **[OPA/Kyverno Comparison →](../opa-kyverno-comparison.md)** - Detailed feature comparison
 - **[Migration Guide →](../opa-kyverno-migration.md)** - Switching between OPA and Kyverno
-- **[Template Library Overview →](index.md)** - Back to main page
+- **[Template Library Overview →](../index.md)** - Back to main page
 
 ### OPA RBAC Templates
 
@@ -5987,15 +6303,15 @@ Reduce cloud costs through policy enforcement:
 
 - [OPA Templates Overview](../index.md)
 - [OPA RBAC Policies](../rbac/index.md)
-- [Kyverno Resource Governance](../resource/index.md)
+- [Kyverno Resource Governance](../../kyverno/resource/index.md)
 
 ### Policy Packaging
 
-Build the policy-platform container that aggregates all policy sources and tools.
+Build the policy-toolkit container that aggregates all policy sources and tools.
 
 #### Overview
 
-The policy-platform container is a multi-stage Docker build that:
+The policy-toolkit container is a multi-stage Docker build that:
 
 1. Pulls policy repositories as OCI containers
 2. Installs policy validation tools (Kyverno, Pluto, Spectral, Helm)
@@ -6003,7 +6319,7 @@ The policy-platform container is a multi-stage Docker build that:
 
 > **One Container, All Policies**
 >
-> The policy-platform image runs identically in local dev, CI pipelines, and reference environments. Zero configuration drift.
+> The policy-toolkit image runs identically in local dev, CI pipelines, and reference environments. Zero configuration drift.
 >
 
 ---
@@ -6019,7 +6335,7 @@ FROM policy-repo-2:tag AS policy_repo_2
 FROM policy-repo-3:tag AS policy_repo_3
 
 ### Final stage: Aggregate and install tools
-FROM alpine:3.24.1
+FROM alpine:3.24.4
 
 ### Install tools
 RUN apk add curl bash helm yq
@@ -6102,7 +6418,7 @@ RUN latest_spectral=$(curl -sSL https://api.github.com/repos/stoplightio/spectra
 ##### Local Build
 
 ```bash
-docker build -t policy-platform:latest -f ci/Dockerfile .
+docker build -t policy-toolkit:latest -f ci/Dockerfile .
 ```
 
 ##### CI Build
@@ -6110,14 +6426,14 @@ docker build -t policy-platform:latest -f ci/Dockerfile .
 ```yaml
 ### Bitbucket Pipelines
 - step:
-    name: Build Policy Platform
+    name: Build Policy Toolkit
     services:
       - docker
     script:
-      - docker build -t policy-platform:${BITBUCKET_BUILD_NUMBER} -f ci/Dockerfile .
-      - docker tag policy-platform:${BITBUCKET_BUILD_NUMBER} policy-platform:latest
-      - docker push policy-platform:${BITBUCKET_BUILD_NUMBER}
-      - docker push policy-platform:latest
+      - docker build -t policy-toolkit:${BITBUCKET_BUILD_NUMBER} -f ci/Dockerfile .
+      - docker tag policy-toolkit:${BITBUCKET_BUILD_NUMBER} policy-toolkit:latest
+      - docker push policy-toolkit:${BITBUCKET_BUILD_NUMBER}
+      - docker push policy-toolkit:latest
 ```
 
 ##### GitHub Actions
@@ -6130,8 +6446,8 @@ docker build -t policy-platform:latest -f ci/Dockerfile .
     file: ./ci/Dockerfile
     push: true
     tags: |
-      policy-platform:${{ github.sha }}
-      policy-platform:latest
+      policy-toolkit:${{ github.sha }}
+      policy-toolkit:latest
 ```
 
 ---
@@ -6170,7 +6486,7 @@ Operating a policy-as-code platform requires:
 **Step 1**: Create policy in policy repo
 
 ```yaml
-### security-policy/charts/security-policy/templates/require-network-policy.yaml
+### security-rules/charts/security-rules/templates/require-network-policy.yaml
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -6200,7 +6516,7 @@ spec:
 **Step 2**: Add to values.yaml
 
 ```yaml
-### security-policy/charts/security-policy/values.yaml
+### security-rules/charts/security-rules/values.yaml
 policies:
   networkPolicy:
     enabled: true
@@ -6210,9 +6526,9 @@ policies:
 **Step 3**: Test locally
 
 ```bash
-docker run --rm -v $(pwd):/workspace policy-platform:latest bash -c '\
-  helm template security /repos/security-policy/charts/security-policy \
-    -f /repos/security-policy/charts/security-policy/values.yaml \
+docker run --rm -v $(pwd):/workspace policy-toolkit:latest bash -c '\
+  helm template security /repos/security-rules/charts/security-rules \
+    -f /repos/security-rules/charts/security-rules/values.yaml \
   > /tmp/policies.yaml &&\
   kyverno apply /tmp/policies.yaml --resource /workspace/test-namespace.yaml\
 '
@@ -6221,14 +6537,14 @@ docker run --rm -v $(pwd):/workspace policy-platform:latest bash -c '\
 **Step 4**: Deploy to dev
 
 ```bash
-### Update policy-platform container (rebuild with new policy)
-docker build -t policy-platform:v1.0.3 -f ci/Dockerfile .
-docker push policy-platform:v1.0.3
+### Update policy-toolkit container (rebuild with new policy)
+docker build -t policy-toolkit:v1.0.3 -f ci/Dockerfile .
+docker push policy-toolkit:v1.0.3
 
 ### Deploy to dev cluster
-helm upgrade security-policy /repos/security-policy/charts/security-policy \
+helm upgrade security-rules /repos/security-rules/charts/security-rules \
   --namespace kyverno \
-  --values /repos/security-policy/cd/dev/values.yaml
+  --values /repos/security-rules/cd/dev/values.yaml
 ```
 
 **Step 5**: Monitor PolicyReports
@@ -6243,7 +6559,7 @@ kubectl get policyreport polr-ns-default -o yaml
 **Step 6**: Switch to Enforce after validation
 
 ```yaml
-### security-policy/cd/prd/values.yaml
+### security-rules/cd/prd/values.yaml
 policies:
   networkPolicy:
     validationFailureAction: Enforce  # Now block violations
@@ -6296,7 +6612,7 @@ validate:
 
 1. Update policy in repo
 2. Increment version (`v2.1.2` → `v2.1.3`)
-3. Rebuild policy-platform container
+3. Rebuild policy-toolkit container
 4. Deploy to clusters
 
 ---
@@ -7668,3 +7984,98 @@ Yes. `slsa-verifier` works identically across toolchains regardless of artifact 
 ---
 
 *Language-specific builds become provable pipelines. Choose your toolchain, implement provenance, verify everywhere.*
+
+## Standardizing Cloud Project Metadata with IaC
+
+Use Infrastructure as Code (IaC) to…
+
+Standardizing metadata and ownership labeling for cloud projects through Infrastructure as Code is critical for maintaining an accurate inventory, preventing configuration drift, and enabling consistent, automated reporting across a large cloud estate.
+This practice ensures every provisioned resource can be immediately classified, tracked, and managed throughout its lifecycle, directly supporting governance, cost management, and operational stability.
+
+!!! note
+    A consistently applied labeling schema is the foundation for automated inventory management.
+Without it, generating accurate reports on resource ownership, business purpose, or criticality becomes a manual, error-prone process that cannot scale.
+
+#### The Case for Standardized Labels
+
+In any large-scale cloud environment, resources are provisioned and de-provisioned constantly. Without a programmatic way to attach identifying metadata at the time of creation, a cloud estate quickly becomes an untraceable collection of assets.
+It becomes difficult to answer basic but critical questions: Who owns this project? What is its business purpose? How critical is it to operations?
+
+Answering these questions is fundamental to effective cloud governance. Standardized labels provide the necessary metadata hooks for a variety of essential functions:
+
+- **Cost Allocation:** Accurately attribute cloud spending to the correct team, project, or business unit.
+- **Security and Compliance:** Identify resources subject to specific regulatory requirements or security policies, and flag those with missing or non-compliant metadata.
+- **Incident Response:** Quickly identify the owning team and criticality level of a resource during an outage or security event, speeding up resolution.
+- **Automated Housekeeping:** Safely identify and decommission orphaned or abandoned resources that are no longer owned or needed, reducing security risks and unnecessary costs.
+
+Attempting to apply these labels manually through a cloud console is unsustainable.
+It introduces human error, is impossible to enforce consistently, and leads directly to configuration drift.
+
+#### Defining a Core Labeling Schema
+
+A successful labeling strategy starts with a simple, enforceable, and universally applicable schema. The goal is not to capture every possible piece of metadata, but to establish a core set of labels that can be applied to every project or resource without ambiguity.
+Complexity is the enemy of adoption; a small, required set of labels is more effective than a large, optional one.
+
+Consider a baseline schema that captures ownership and criticality. This provides the minimum information needed for effective inventory management.
+
+| Key | Value Type | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `owner-team` | String | The name of the team responsible for the project\'s lifecycle. | `platform-engineering` |
+| `criticality` | Enum | The business impact if the project is unavailable. | `tier-1` |
+
+This schema should be applied consistently as part of your organization\'s cloud standards. The values for keys like `owner-team` should be standardized to ensure consistency.
+
+#### Enforcing Labels with Infrastructure as Code
+
+The only reliable way to enforce a labeling schema is to declare it within your Infrastructure as Code (IaC) definitions. When labels are part of the code, they are subject to the same review, validation, and deployment processes as the infrastructure itself.
+
+> **Configuration Drift from Manual Changes**
+>
+> Labels applied manually via the cloud provider\'s console or CLI on an IaC-managed resource are a form of configuration drift.
+> The next time the IaC tool runs a plan, it will detect a difference between the declared state (in code) and the actual state (in the cloud).
+> On apply, it will revert the manual changes, silently erasing the out-of-band metadata.
+>
+
+By defining labels in code, you create a single source of truth for your resource metadata. This approach makes the labeling schema self-documenting and automatically enforced with every `apply` operation. It turns a governance requirement into a testable, version-controlled artifact.
+
+#### Implementing Labels in Practice
+
+Implementing this in your IaC module for a cloud project is straightforward. All major IaC tools provide a mechanism for attaching key-value labels or tags to resources. For example, when defining a generic cloud project, you would include a `labels` block that specifies the required key-value pairs.
+
+Here is a concrete example using Config Connector, Google Cloud's Kubernetes-native IaC controller:
+
+```yaml
+apiVersion: resourcemanager.cnrm.cloud.google.com/v1beta1
+kind: Project
+metadata:
+  name: example-project-prod
+  labels:
+    owner-team: "platform-engineering"
+    criticality: "tier-2"
+spec:
+  folderRef:
+    external: "folders/1234567890"
+```
+
+In this example, the project is explicitly and permanently tagged with its owner and criticality. Any attempt to change these labels outside of the IaC pipeline will be detected and reverted, ensuring the integrity of the metadata.
+
+#### Handling Provider-Injected Metadata
+
+Cloud providers or IaC tools often inject their own metadata to track how a resource was created. For instance, a resource provisioned via a specific IaC tool might automatically receive a label like `iac-provisioned=true`.
+
+This system-level metadata typically coexists peacefully with user-defined labels. When you declare your own `labels` map, the provider\'s IaC agent merges your map with its own.
+The presence of a provider-injected label does not conflict with or override the labels you declare in code.
+You do not need to account for them in your resource definitions; the final resource will simply carry both sets of labels.
+
+#### Auditing and Reporting
+
+With a standardized and enforced labeling schema in place, auditing and reporting become simple, automatable tasks. You can use the cloud provider\'s native APIs, SDKs, or command-line tools to query for resources based on their labels.
+
+This enables powerful, cross-cutting views of your cloud estate that are not tied to the organizational hierarchy of folders or accounts.
+You can instantly generate a report of all `tier-1` projects, list all resources owned by the `platform-engineering` team, or calculate the total cost of all `development` environments, regardless of where they reside in the resource hierarchy.
+This capability is the ultimate payoff for the discipline of maintaining metadata as code.
+
+#### Related
+
+- [Resource Ownership and Criticality Tagging](../../patterns/governance/ownership-tagging/index.md) - The vendor-neutral governance pattern this article implements: a two-axis taxonomy independent of where the labels physically live
+- [Config Connector](../../patterns/governance/ownership-tagging/config-connector.md) - The GCP-specific mechanism, where labels can only reach the cloud project by way of Kubernetes `metadata.labels` propagation, not a `spec` field

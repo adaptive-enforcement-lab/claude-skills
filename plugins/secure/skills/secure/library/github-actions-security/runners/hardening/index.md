@@ -337,7 +337,3 @@ Confine the runner process with AppArmor mandatory access control.
 apparmor_parser -r /etc/apparmor.d/github-runner
 aa-enforce /opt/github-runner/bin/Runner.Listener
 ```
-
-## Network Isolation
-
-Isolate runners from production systems and restrict network access to required destinations only.

@@ -132,7 +132,7 @@ jobs:
 - name: Generate SBOM
   run: syft packages . -o spdx-json > sbom.spdx.json
 - name: Attach to release
-  run: gh release upload ${{ github.ref_name }} sbom.spdx.json
+  run: gh release upload "$GITHUB_REF_NAME" sbom.spdx.json
 ```
 
 ### 3. GitHub App Authentication
