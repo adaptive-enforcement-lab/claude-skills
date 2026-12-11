@@ -18,6 +18,9 @@ Finding and fixing security issues before they become incidents.
 - [Runtime Security](library/cloud-native/gke-hardening/runtime-security/index.md) — Pod Security Standards and admission controllers…
 - [Workload Identity Federation Implementation](library/cloud-native/workload-identity/index.md) — Workload Identity Federation implementation guide.
 
+## Credential Management
+- [Credential Rotation at Scale](library/credential-management/rotation/index.md) — Vendor-neutral patterns for automated credential rotation…
+
 ## GitHub Actions Security Patterns Hub
 
 Complete security patterns for GitHub Actions…
