@@ -187,3 +187,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
+
+      # google-github-actions/auth v2.1.4
+      - uses: google-github-actions/auth@f112390a2df9932162083945e46d439060d66ec2
+        with:
+          workload_identity_provider: 'projects/123456789/locations/global/workloadIdentityPools/github-pool/providers/github-provider'
+          service_account: 'deploy@my-project.iam.gserviceaccount.com'
+
+      # Temporary credentials now available
+      - run: gcloud storage cp ./dist/* gs://my-deployment-bucket/
+```

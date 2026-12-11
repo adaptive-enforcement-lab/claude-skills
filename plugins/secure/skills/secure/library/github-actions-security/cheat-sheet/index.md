@@ -341,3 +341,20 @@ permissions:
   contents: read  # Read-only access
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
+      - run: npm test
+      # Secrets not accessible - safe from exfiltration
+
+  # Save artifacts for later comment workflow
+  save-pr-number:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.number }}" > pr-number.txt
+      - uses: actions/upload-artifact@26f96dfa697d77e81fd5907df203aa23a56210a8  # v4.3.0
+        with:
+          name: pr-number
+          path: pr-number.txt
+```
