@@ -300,5 +300,3 @@ jobs:
         run: |
           gh api repos/adaptive-enforcement-lab/${{ matrix.repo }}
 ```
-
-## Token Caching Patterns

@@ -341,3 +341,22 @@ Allowed workflows:
 Automate workflow restriction configuration using GitHub API.
 
 ```bash
+#!/bin/bash
+# Configure workflow restrictions for runner group
+
+set -euo pipefail
+
+ORG="your-organization"
+RUNNER_GROUP_ID="123"
+GROUP_NAME="prod-runners"
+
+# Enable workflow restrictions and set allowed workflows
+gh api \
+  --method PATCH \
+  -H "Accept: application/vnd.github+json" \
+  "/orgs/${ORG}/actions/runner-groups/${RUNNER_GROUP_ID}" \
+  -f name="${GROUP_NAME}" \
+  -F restricted_to_workflows=true \
+  -f "selected_workflows[]=${ORG}/production-api/.github/workflows/deploy-production.yml@refs/heads/main" \
+  -f "selected_workflows[]=${ORG}/production-web/.github/workflows/deploy-production.yml@refs/heads/main"
+```

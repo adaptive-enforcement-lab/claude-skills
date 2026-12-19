@@ -283,5 +283,3 @@ flowchart TD
 >
 > Some permissions require **organization-level** access. Installing the app on individual repositories won't grant these permissions.
 >
-
-## Rate Limiting (429 Errors)
