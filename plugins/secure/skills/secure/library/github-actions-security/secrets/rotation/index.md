@@ -342,3 +342,6 @@ jobs:
           )
 
           curl -X POST -H 'Content-type: application/json' \
+            --data "$payload" \
+            "${{ secrets.SLACK_WEBHOOK_URL }}"
+```

@@ -10,9 +10,17 @@ description: >-
 
 Making security mandatory through automation.
 
+## Automated Policy Enforcement for IaC in CI Pipelines
+
+Use CI/CD pipeline integration to proactively…
+
 ## Branch Protection Enforcement Patterns
 
 Comprehensive branch protection configuration patterns with…
+
+## CI/CD Compliance Audits for Component Integrity
+
+Automate component identity and release process…
 
 ## Implementation Roadmap
 
@@ -25,6 +33,14 @@ Phased rollout plan for SDLC hardening.
 
 ## Incident Readiness
 - [Incident Response Playbook Templates](library/incident-readiness/playbook-library/index.md) — Incident response playbook templates for Kubernetes.
+
+## Integrating Automated Compliance Audits in the CI Pipeline
+
+Implement automated compliance audits as discrete…
+
+## Migrating From Data Dumps to Stream-Based Assets
+
+A practice guide for migrating from…
 
 ## Policy-as-Code: End-to-End Enforcement
 
@@ -46,7 +62,7 @@ Enforce security and compliance policies across…
 - [OPA Policy Templates](library/policy-as-code/template-library/opa/index.md) — OPA Gatekeeper policy templates overview.
 - [OPA RBAC Templates](library/policy-as-code/template-library/opa/rbac/index.md) — OPA RBAC policies preventing cluster-admin privilege…
 - [OPA Resource Governance Templates](library/policy-as-code/template-library/opa/resource/index.md) — OPA resource governance policies enforcing CPU/memory…
-- [Policy Packaging](library/policy-as-code/policy-packaging/index.md) — Build policy-platform containers that aggregate Kyverno…
+- [Policy Packaging](library/policy-as-code/policy-packaging/index.md) — Build policy-toolkit containers that aggregate Kyverno…
 - [Policy-as-Code Operations](library/policy-as-code/operations/index.md) — Manage Kyverno policy lifecycle from creation…
 - [Policy-as-Code Template Library](library/policy-as-code/template-library/index.md) — Production-ready policy template library: 48 battle-tested…
 - [Runtime Deployment: Admission Control with Kyverno](library/policy-as-code/runtime-deployment/index.md) — Deploy Kyverno admission control as final…
@@ -59,6 +75,10 @@ CI/CD pipelines as merge gates.
 
 Complete SLSA implementation playbook: clarify SLSA…
 - [SLSA Provenance: Toolchain Integration](library/slsa-provenance/toolchains/index.md) — SLSA provenance for Go, Node.
+
+## Standardizing Cloud Project Metadata with IaC
+
+Use Infrastructure as Code (IaC) to…
 
 ## Full Reference
 
