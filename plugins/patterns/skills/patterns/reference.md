@@ -428,6 +428,336 @@ These architectural patterns complement:
 
 *Build systems that scale, change, and survive.*
 
+### GitOps Multi-Cluster Delivery with ArgoCD ApplicationSets
+
+One `Application` manifest per cluster works until it doesn't. Past a handful of clusters, hand-written manifests turn into copy-paste sprawl.
+
+Every new cluster means a new file. Every config drift means a manual diff. Every environment means another chance to miss one.
+
+> **Implementation Guide**
+>
+> This guide is part of a modular documentation set. Refer to related guides for complete context.
+>
+
+ApplicationSets solve this by generating `Application` resources from a template plus a data source. Define the template once. Let a generator produce one Application per cluster, per environment, or per directory in a Git repository.
+
+#### The Problem
+
+A single `Application` manifest targets a single cluster:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: api-cluster-1
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/example-org/manifests
+    path: apps/api
+    targetRevision: main
+  destination:
+    server: https://cluster-1.example.internal
+    namespace: api
+```
+
+Ten clusters means ten of these, hand-maintained. A change to the sync policy, the source path, or the project means editing ten files and hoping none of them drift out of sync with each other.
+
+App-of-apps (a parent `Application` that manages a tree of child `Application` manifests) organizes the sprawl into a directory structure. It still requires a manifest per cluster somewhere in that tree. It doesn't remove the sprawl, it just files it neatly.
+
+ApplicationSets remove the manual step entirely. A generator produces the list of target clusters or paths at reconciliation time, and the controller renders one `Application` per entry from a shared template.
+
+#### ApplicationSet Generators
+
+Three generators cover most multi-cluster delivery needs: an explicit list, cluster auto-discovery, and a Git-driven fan-out.
+
+##### List Generator
+
+Use the list generator when the target set is small, static, and known up front. It's the most explicit option: every cluster is spelled out in the manifest.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: api-list
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - cluster: cluster-1
+            url: https://cluster-1.example.internal
+            env: dev
+          - cluster: cluster-2
+            url: https://cluster-2.example.internal
+            env: staging
+  template:
+    metadata:
+      name: "api-{{cluster}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/example-org/manifests
+        path: "apps/api/overlays/{{env}}"
+        targetRevision: main
+      destination:
+        server: "{{url}}"
+        namespace: api
+      syncPolicy:
+        automated:
+          selfHeal: true
+```
+
+Adding a cluster means adding an entry to `elements`. No new file, no copy-paste template.
+
+##### Cluster Generator
+
+Use the cluster generator when clusters are already registered with ArgoCD (via `argocd cluster add` or a `Secret` labeled for cluster discovery) and the target set should track that registry automatically. A label selector narrows which registered clusters participate.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: api-cluster-discovery
+  namespace: argocd
+spec:
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            environment-tier: workload
+  template:
+    metadata:
+      name: "api-{{name}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/example-org/manifests
+        path: "apps/api/overlays/{{metadata.labels.env}}"
+        targetRevision: main
+      destination:
+        server: "{{server}}"
+        namespace: api
+      syncPolicy:
+        automated:
+          selfHeal: true
+```
+
+Register a new cluster with the `environment-tier: workload` label and it picks up the `api` application on the next reconciliation.
+
+Deregister it and the ApplicationSet controller removes the corresponding Application. Depending on `syncPolicy.preserveResourcesOnDeletion`, it may remove the deployed resources too. See [Rollback and Pruning Safety Guardrails](#rollback_and_pruning_safety_guardrails) below.
+
+##### Git Generator
+
+Use the Git generator to template one set of manifests across many target paths in a repository. It supports either directories or files, whichever matches how the repo is organized. This is the fan-out pattern behind most "one set of manifests, many clusters" setups.
+
+Directory mode treats each matching directory as a generator entry:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: api-git-directories
+  namespace: argocd
+spec:
+  generators:
+    - git:
+        repoURL: https://github.com/example-org/fleet-config
+        revision: main
+        directories:
+          - path: "clusters/*"
+  template:
+    metadata:
+      name: "api-{{path.basename}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/example-org/manifests
+        path: apps/api
+        targetRevision: main
+      destination:
+        server: "https://{{path.basename}}.example.internal"
+        namespace: api
+      syncPolicy:
+        automated:
+          selfHeal: true
+```
+
+File mode reads structured data (JSON or YAML) out of matching files. Use it when each cluster needs more metadata than a directory name conveys:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: api-git-files
+  namespace: argocd
+spec:
+  generators:
+    - git:
+        repoURL: https://github.com/example-org/fleet-config
+        revision: main
+        files:
+          - path: "clusters/*/config.yaml"
+  template:
+    metadata:
+      name: "api-{{cluster}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/example-org/manifests
+        path: "apps/api/overlays/{{env}}"
+        targetRevision: main
+      destination:
+        server: "{{url}}"
+        namespace: api
+      syncPolicy:
+        automated:
+          selfHeal: true
+```
+
+Adding a cluster becomes a Git commit: drop a new `clusters/<name>/config.yaml`, merge it, and the ApplicationSet controller generates the Application on the next reconciliation. No direct interaction with the ArgoCD API required.
+
+#### Sync Policies: Automated, Self-Heal, Prune
+
+Three independent flags control how aggressively ArgoCD reconciles the live cluster state toward Git:
+
+| Setting | What it does | Risk if misused |
+| --------- | --------------- | ------------------ |
+| `automated` | Syncs automatically when Git changes, instead of waiting for a manual sync | Low. Just removes the manual trigger. |
+| `selfHeal` | Reverts manual `kubectl` changes back to what's in Git on the next reconciliation loop | Low. It's the point of GitOps, but the cluster is not safe to hand-edit. |
+| `prune` | Deletes live resources that no longer exist in Git | High. A bad merge, a moved directory, or a Git generator matching the wrong path deletes real resources. |
+
+Safe defaults for anything that isn't a disposable environment:
+
+```yaml
+syncPolicy:
+  automated:
+    selfHeal: true
+    prune: false   # require an explicit, reviewed step to delete resources
+  syncOptions:
+    - CreateNamespace=false
+```
+
+`selfHeal: true` is close to free. It enforces that Git is the only path to change, which is the entire point of adopting GitOps.
+
+`prune: true` is where the actual risk lives. It turns "resource missing from Git" into "resource deleted from the cluster."
+A Git generator with an overly broad path match, a rename that isn't reflected everywhere, or a bad rebase can make resources disappear from Git by accident.
+Enable `prune` deliberately, per environment, once the team trusts the pipeline that produces the manifests. Don't enable it as a default.
+
+#### Promoting Through Environments Safely
+
+The multi-cluster fan-out from a Git or cluster generator answers "how do I deploy the same thing everywhere." It doesn't answer "how do I trust a change enough to deploy it everywhere." Those are separate problems, and conflating them is how a bad change lands on every cluster simultaneously.
+
+Environment promotion validates a change in one environment before it reaches the next.
+It's a separate, complementary pattern, covered in full in [Environment Progression Testing](../environment-progression.md).
+The short version: gate the `targetRevision` (or the overlay path) that each tier's Application points at, and advance it stage by stage rather than pointing every cluster at the same moving branch.
+
+```yaml
+### Dev cluster tracks the branch directly: fast feedback, low blast radius
+targetRevision: main
+
+### Staging tracks a tag that's promoted after dev validates
+targetRevision: release-candidate
+
+### Production tracks a tag that's promoted after staging validates
+targetRevision: stable
+```
+
+An ApplicationSet's list or file generator is a natural place to encode this. Each entry names its own `targetRevision` alongside its cluster, so the generator itself becomes the promotion manifest.
+
+If your organization has a defined environment order, longer than the simple dev-staging-production chain shown above, the ApplicationSet template should walk changes through that same order rather than syncing every tier from the same ref.
+See [Environment Progression Testing](../environment-progression.md) for the validation gates that belong between each stage.
+
+#### Least-Privilege RBAC
+
+ArgoCD's own RBAC (the `argocd-rbac-cm` ConfigMap, expressed as policy CSV lines) controls which humans and CI identities can act on which `AppProject`. Scope an `AppProject` per environment tier or per team, and restrict it to the source repositories and destination clusters it actually owns:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: fleet-workloads
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://github.com/example-org/manifests
+    - https://github.com/example-org/fleet-config
+  destinations:
+    - server: "*"
+      namespace: api
+  clusterResourceWhitelist: []  # no cluster-scoped resources from this project
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ConfigMap
+```
+
+`clusterResourceWhitelist: []` blocks the project from ever creating a `ClusterRole`, a `Namespace`, or any other cluster-scoped object.
+An ApplicationSet targeting this project physically cannot escalate past namespace boundaries, no matter what a generator produces.
+`namespaceResourceWhitelist` narrows further, to exactly the kinds this fleet of applications legitimately deploys.
+
+This is the same least-privilege principle applied at the Kubernetes RBAC layer, for the ArgoCD controller's own ServiceAccount and for any CLI or CI identity acting against the cluster.
+See [RBAC Configuration](../../argo-workflows/templates/rbac.md) for the ServiceAccount, Role, and RoleBinding pattern, and the `resourceNames` restriction technique.
+It applies just as well to scoping what the ArgoCD application controller can touch on a target cluster.
+
+#### Drift Detection and Reconciliation Loop
+
+ArgoCD's application controller runs a continuous reconciliation loop. It reads the desired state from Git, reads the live state from the target cluster, diffs them, and corrects the difference automatically when `automated.selfHeal` is set.
+This runs on a timer (default three minutes) and on webhook-triggered Git changes, whichever comes first.
+
+Drift shows up in the ArgoCD UI and CLI as one of three sync states:
+
+- **Synced**: live state matches Git, nothing to do
+- **OutOfSync**: live state differs from Git, either because Git changed or because something (a person, another controller) changed the cluster directly
+- **Unknown**: the controller couldn't compute a diff, usually a CRD or plugin issue
+
+`selfHeal: true` closes the loop automatically. Any OutOfSync state triggered by a direct cluster change reverts on the next reconciliation. Without it, drift accumulates silently until someone notices the UI showing OutOfSync and syncs manually, by which point nobody remembers what changed or why.
+
+> **Treat sustained drift as an alert, not a curiosity**
+>
+> A cluster that's been OutOfSync for hours means either self-heal is off somewhere it shouldn't be, or something is actively fighting the reconciliation loop. Alert on it. Don't wait for someone to notice the UI.
+>
+
+#### Rollback and Pruning Safety Guardrails
+
+This is the section that keeps a bad promotion from turning into a cluster-wide incident.
+
+**Never enable `prune: true` on a generator whose path match is broader than intended.**
+A Git generator using `directories: [{path: "clusters/*"}]` matches every directory under `clusters/`, including one that got created by accident during a rebase.
+If `prune` is on, ArgoCD deletes every resource belonging to Applications generated from paths that no longer exist, including paths that were only ever meant to be temporary.
+Pin the glob as tightly as the actual cluster layout allows. Treat any generator path widening as a change that needs the same review a production deploy gets.
+
+**Use `preserveResourcesOnDeletion` when an ApplicationSet's generator output can shrink.**
+If a cluster generator's label selector stops matching a cluster (the label was removed, the cluster was deregistered), the ApplicationSet controller deletes the generated Application.
+By default that cascades to deleting the resources that Application deployed.
+Set `preserveResourcesOnDeletion: true` in `spec.syncPolicy` when losing a generator entry should orphan the resources instead of tearing them down. This is appropriate for anything where "stop managing this" and "delete this" are meaningfully different operations:
+
+```yaml
+spec:
+  syncPolicy:
+    applicationsSync: create-update  # never auto-delete generated Applications
+    preserveResourcesOnDeletion: true
+```
+
+**Roll back through Git, not through the ArgoCD UI.**
+ArgoCD supports rolling an Application back to a previous sync revision directly, but that's a one-off override.
+The next automated sync undoes it immediately, or, if `selfHeal` catches it first, reverts it before the operator even confirms the rollback worked.
+The durable rollback is a Git revert, or a `targetRevision` pointer moved back to the last known-good tag, the same mechanism that promoted the change forward.
+Treat the UI-level rollback as a stopgap for the minutes it takes to push the real fix, not the fix itself.
+
+**Stage `prune` rollout the same way you stage the applications themselves.**
+Turn it on for dev first, watch it run clean for a review cycle, then promote it to staging, then production, the same environment progression the workloads themselves go through.
+A `prune` setting that's never been exercised in a lower environment is a `prune` setting nobody has verified is safe.
+
+#### Related
+
+- [The Cold Sweat Deploy](../../../blog/posts/2026-08-09-the-cold-sweat-deploy.md) - the incident that motivated writing this pattern down. A midnight `kubectl apply` failure across a growing cluster fleet, and the move to declarative, Git-driven delivery that followed.
+- [Hub and Spoke](../hub-and-spoke/index.md) - the same centralize-coordination, distribute-execution shape, applied to workflow orchestration instead of cluster delivery.
+- [Environment Progression Testing](../environment-progression.md) - promoting a single service through dev, staging, and production. The validation gate that should sit in front of any environment tier an ApplicationSet targets.
+
 ### Hub and Spoke
 
 One hub coordinates. Many spokes execute. The hub doesn't do the work. It distributes, tracks, and summarizes.
@@ -1236,7 +1566,7 @@ For deploying and managing Argo Events in production:
 
 - [Argo Workflows Patterns](../argo-workflows/index.md) - WorkflowTemplate design and error handling
 - [Event-Driven Deployments](../../blog/posts/2025-12-14-event-driven-deployments-argo.md) - The journey to zero-latency automation
-- [ConfigMap as Cache Pattern](../efficiency/idempotency/caches.md) - Volume mounts for zero-API reads
+- [ConfigMap as Cache Pattern](../../build/efficiency-patterns/configmap-cache.md) - Volume mounts for zero-API reads
 
 ### Argo Events Setup Guide
 
@@ -1294,7 +1624,7 @@ This guide covers EventSource, EventBus, and Sensor configuration for event-driv
 #### Related
 
 - [Argo Workflows Patterns](../../argo-workflows/index.md) - WorkflowTemplate design and error handling
-- [ConfigMap as Cache Pattern](../../../patterns/efficiency/idempotency/caches.md) - Volume mounts for zero-API reads
+- [ConfigMap as Cache Pattern](../../../build/efficiency-patterns/configmap-cache.md) - Volume mounts for zero-API reads
 - [Event-Driven Deployments](../../../blog/posts/2025-12-14-event-driven-deployments-argo.md) - The journey to zero-latency automation
 
 ### Event Routing
@@ -1901,6 +2231,391 @@ WorkflowTemplates solve this by extracting the workflow logic into a standalone 
 - [Workflow Composition](../composition/index.md) - Child workflows and orchestration
 - [Scheduled Workflows](../scheduled/index.md) - CronWorkflow patterns
 
+## Authoritative Architectural Documentation and Data Contracts
+
+Make architecture docs the enforced source…
+
+> **Documentation Drift Is a Critical Risk**
+>
+> Docs that drift from the deployed system cause bad calls, broken integrations, and debugging sessions that start from a false map. Treat architecture documentation as a living artifact, enforced with the same rigor as code.
+>
+
+#### Intent
+
+**Make architectural documentation the enforced source of truth for data flows, and make the boundary between strict data contracts and flexible components explicit and checkable.**
+
+Most systems mix two kinds of data structure: contracts that external consumers depend on, and internal shapes a team can change on its own schedule. When documentation does not draw that line clearly, both sides lose.
+
+Consumers build against internals that shift under them. Teams stop iterating because they are not sure what is safe to touch.
+
+#### Motivation
+
+Use this pattern when:
+
+- **Multiple teams or services consume the same data.** A schema change from one team breaks another team's pipeline without warning.
+- **Docs and code have already drifted once.** If it happened once, it will happen again without enforcement.
+- **Onboarding requires guessing which fields are safe to change.** New engineers should not have to read consumer code to find out.
+- **Data crosses a trust boundary.** Ingestion pipelines, message buses, and public APIs all need a documented, validated shape at the edge.
+
+Skip the heavyweight version of this pattern for single-service internal state that never crosses a boundary. Enforce it wherever data moves between components owned by different teams.
+
+#### Structure
+
+A contract has three parts: the schema, the enforcement gate, and the documentation that points at both.
+
+| Characteristic | Data Contracts | Flexible Components |
+| --------------- | -------------- | -------------------- |
+| Purpose | Guarantee compatibility, block breaking changes | Enable fast internal iteration |
+| Enforcement | Automated schema validation at the boundary | Team convention, code review |
+| Blast radius of a change | High, requires coordinated update across consumers | Low, contained to one component |
+| Examples | API schemas, message bus payloads, public data models | Internal structs, scratch queues, UI state |
+| Doc focus | Formal schema, version history, changelog | High-level behavior, not field-by-field detail |
+
+Documentation for a contracted domain states three things:
+
+1. **Contracted nature**: this domain is governed by a schema, not by convention.
+2. **Enforcement gate**: where validation runs and what it blocks (schema registry, API gateway, CI check).
+3. **Consumer guarantee**: what shape a consumer can rely on, and what constitutes a breaking change.
+
+Documentation for a flexible component states that it is unconstrained internally, as long as it still satisfies any contract it exposes outward.
+
+#### Implementation
+
+##### Define the contract as a schema, not a paragraph
+
+A schema is testable. A paragraph is not.
+
+```json title="schemas/order-created.schema.json"
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.internal/schemas/order-created.schema.json",
+  "title": "OrderCreated",
+  "type": "object",
+  "required": ["order_id", "customer_id", "amount_cents", "currency", "created_at"],
+  "properties": {
+    "order_id": { "type": "string", "format": "uuid" },
+    "customer_id": { "type": "string", "format": "uuid" },
+    "amount_cents": { "type": "integer", "minimum": 0 },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "created_at": { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": false
+}
+```
+
+`additionalProperties: false` is the enforcement teeth. It turns an undocumented field into a rejected payload instead of a silent addition nobody reviewed.
+
+##### Validate every payload against the schema, in CI
+
+The schema is worthless if nothing checks payloads against it before merge.
+
+```bash title="scripts/validate-contract.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCHEMA="schemas/order-created.schema.json"
+SAMPLES_DIR="samples/order-created"
+
+for sample in "${SAMPLES_DIR}"/*.json; do
+  echo "Validating ${sample} against ${SCHEMA}"
+  check-jsonschema --schemafile "${SCHEMA}" "${sample}"
+done
+```
+
+Wire the script into the pipeline so a schema violation fails the build, not just a code review comment:
+
+```yaml title=".github/workflows/validate-data-contracts.yml"
+name: Validate Data Contracts
+
+on:
+  pull_request:
+    paths:
+      - "schemas/**"
+      - "samples/**"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validator
+        run: pip install check-jsonschema
+      - name: Validate contract samples
+        run: bash scripts/validate-contract.sh
+```
+
+Point the documentation for this domain directly at the schema file and this workflow. A reader should be able to jump from the doc to the exact gate that enforces it, not take the doc's word for it.
+
+##### Keep the doc close to the gate
+
+- **Version the schema in the same repo as the docs**, so a schema change and its doc update land in the same pull request.
+- **Link the doc section to the schema file path and the CI job name**, not to a description of them.
+- **Review schema changes like API changes.** A required field added to `required` is a breaking change for every consumer.
+
+#### Consequences
+
+##### Benefits
+
+| Benefit | Impact |
+| ------- | ------ |
+| Enforced compatibility | Consumers build against a guarantee, not a guess |
+| Faster onboarding | New engineers read one schema instead of tracing consumer code |
+| Caught drift | A payload that violates the contract fails CI before it reaches production |
+| Clear iteration boundary | Teams know exactly which fields they can change freely |
+
+##### Trade-offs
+
+| Trade-off | Mitigation |
+| --------- | ---------- |
+| Schema maintenance overhead | Only apply to boundaries with real external consumers |
+| Slower changes to contracted fields | That friction is the point: coordinate before breaking consumers |
+| Docs can still drift from the schema file itself | Link, don't duplicate. The doc should reference the schema, not restate it |
+
+#### Related Patterns
+
+- **[Secure-by-Design Pattern Library](../security/secure-by-design/index.md)**: Enforcing properties at admission time rather than trusting convention
+- **[Fail Fast](../error-handling/fail-fast/index.md)**: Rejecting bad input before it enters the pipeline
+- **[Three-Stage Design](../architecture/three-stage-design.md)**: Validation as a discrete stage before processing
+
+## Centralizing Orchestration with a Service Control Plane
+
+A dedicated control plane for microservices…
+
+Establishing a dedicated microservice orchestration layer is critical for centralizing service discovery, inter-service communication patterns, and fault tolerance mechanisms.
+This layer is often implemented as a service control plane. It consists of unified, platform-level components that manage the lifecycle and networking of individual services.
+This approach decouples service-to-service communication logic from the application code, allowing for greater consistency and scalability.
+
+!!! note
+    A key early indicator of the need for a control plane is the proliferation of bespoke, service-specific solutions for configuration management and secret propagation. Standardizing this with a central component like a "Config-Reloader" prevents configuration drift and reduces operational overhead.
+
+#### Adopt a Centralized Telemetry Pipeline
+
+Before services can be effectively orchestrated, they must be observable.
+The first step is to establish a single, standardized pipeline for collecting and processing telemetry (metrics, logs, and traces) from all microservices.
+This involves deploying a dedicated, vendor-agnostic collector agent, such as a "Telemetry-Collector," within your environment.
+
+This component is configured to receive data from all services, enrich it with platform-level metadata (e.g., node, cluster, region), and then forward it to one or more observability backends.
+Commits related to this effort often involve updating the collector version and its configuration to add new processing rules or support new backend integrations.
+Centralizing this function removes the burden of telemetry collection from individual service teams and ensures a consistent, high-quality data stream for monitoring and alerting.
+
+#### Standardize Configuration and Secret Reloading
+
+In a dynamic microservices environment, services must be able to react to changes in configuration, such as feature flags, external API endpoints, or updated credentials, without requiring a full restart.
+A common pattern is to deploy a dedicated utility that monitors for changes in configuration maps and secrets and automatically triggers a graceful reload in the affected service instances.
+
+This "Config-Reloader" utility is a critical part of the orchestration layer, responsible for automating configuration updates to enable faster and safer configuration changes across the entire fleet.
+
+#### Formalize a Promotion and Rollout Process
+
+A key function of a mature orchestration layer is managing the deployment and promotion of services across different environments (e.g., Development, Staging, Production).
+This process should be automated and gated, managed through a central platform repository that defines the desired state for each environment.
+
+The commit history for a platform often reveals a structured promotion process where version bumps for core components are promoted to environments like Development and Staging.
+This is visible through pull requests with titles like `chore(promote): <component> <version> → DEV`.
+
+| Environment | Summary |
+| --- | --- |
+| Development (DEV) | Changes are promoted via pull request. |
+| Staging (STG) | Changes are promoted from Development after validation. |
+
+This structured promotion process, managed via pull requests and version bumps in a values file, is a cornerstone of reliable service orchestration, ensuring that changes are validated incrementally.
+
+#### Decouple Service-to-Service Communication
+
+The orchestration layer should provide a transparent mechanism for service discovery and inter-service communication.
+Instead of services hardcoding the network locations of their dependencies, they should rely on a service registry.
+The control plane automatically registers and de-registers service instances as they scale up or down, and it provides a stable endpoint (e.g., a virtual service IP or a DNS name) for clients to use.
+
+!!! warning
+    When migrating to a centralized service discovery model, a common pitfall is overlooking the need to update network policies.
+    Ensure that your networking rules allow traffic from the new control plane components.
+
+#### Implement Foundational Resilience Patterns
+
+Fault tolerance should be a default feature of the platform, not an afterthought left to individual application developers. A service control plane can enforce baseline resilience patterns transparently. Early efforts in this area typically focus on:
+
+*   **Transient Failure Handling:** Implementing mechanisms to gracefully handle temporary service unavailability or network issues.
+*   **Cascading Failure Prevention:** Introducing safeguards to prevent issues in one service from impacting others.
+*   **Service Health Monitoring:** Establishing reliable methods for the orchestration layer to assess service health and manage traffic accordingly.
+
+These mechanisms are often configured within the same set of platform-level files that manage deployments and promotions, ensuring they are applied consistently to every service in the ecosystem.
+The move from per-service resilience logic to a centralized model is a significant step in maturing a microservices architecture.
+
+## Composite Map Keys and Decoupled Mismatch Observability
+
+Promote secondary resource identity into a…
+
+Keying cross-environment inventory maps by application name alone merges resources backed by different charts into a single bucket, forcing downstream logic into scattered comparison guards and non-deterministic map scans.
+Promoting the secondary chart identity into a composite map key at construction time enforces separation structurally while isolating cross-chart reporting into a decoupled observability pass.
+For the data-model change on its own, see [Using Composite Keys for Reliable Application Identification](../using-composite-keys-for-reliable-application-identification/index.md); this page covers what replaces the guards.
+
+> **Tactical guards create silent fail-closed paths**
+>
+> Rejecting cross-chart pairings at comparison sites stops invalid promotions, but without dedicated reporting, zero promotable candidates looks identical whether an environment is genuinely at parity or silently skipped due to a diverged chart identity.
+>
+
+#### Recognizing Name-Only Keying Failures
+
+Inventory builders that group environment state solely by managed application name assume every environment runs the same underlying chart for that name.
+During a chart migration, such as moving an application from a shared generic chart to a dedicated native chart, production often retains the legacy chart while lower environments run the new one.
+
+Merging both streams into one environment map creates two linked defects:
+
+- **Cross-variant promotion collisions**: Candidate selectors compare unrelated version histories from different charts across environments and propose invalid upgrades.
+- **Non-deterministic identity scans**: Helpers such as version resolvers lack a reliable chart identity for the bucket and fall back to scanning the environment map for the first non-empty chart.
+  Under randomized map iteration, the returned chart varies between runs, hiding the same collision class as a latent bug.
+
+Patching every candidate evaluation path with comparison-site guards stops immediate bad matches, but every new consumer must remember to repeat the check.
+
+#### Choosing What Belongs in the Composite Key
+
+A composite key should capture only the attributes that define true resource equivalence, excluding transient transport or registry metadata.
+
+| Design Option | Cross-Chart Isolation | Chart Identity Lookup | Operational Trade-off |
+| --- | --- | --- | --- |
+| Name-only key with comparison guards | Enforced piecemeal at each call site | Non-deterministic scan across environments | New paths can miss guards; parity and skips conflate |
+| Composite key (name + chart) | Enforced by construction per bucket | Deterministic direct read from loop key | Requires a flattening helper for name-only views |
+| Over-specified key (name + chart + repository URL) | Over-segmented during registry moves | Deterministic direct read from loop key | Same chart splits across buckets when repository URLs differ |
+
+Deliberately exclude chart repository URLs from the key and from mismatch checks.
+During migrations from a legacy chart repository to an OCI registry, the same chart legitimately carries different repository URLs across environments for an extended period; keying on repository URL treats valid promotions as mismatches.
+
+#### Enforcing Separation at Construction Time
+
+Move invariant enforcement from downstream call sites into the inventory data model itself:
+
+1. **Introduce a composite key struct**: Replace the plain string key on the inventory map with a two-field struct that holds the application name and the chart name. Update every builder that constructs the map, whatever its input source, to index entries by both fields.
+2. **Delete unreachable comparison guards**: Once a same-named application split across two charts lands in two separate buckets, every entry inside a single bucket shares one chart identity by construction.
+   Remove the ad hoc chart-equality guards from all candidate evaluation paths rather than keeping dead defensive code.
+3. **Eliminate fallback map scans**: Remove helpers that iterate over environment maps to infer a chart name. Read chart identity directly from the iteration key and pass it explicitly into version resolvers and downstream evaluators.
+
+#### Isolating Mismatch Reporting as an Observability Pass
+
+When composite keys prevent candidate selection from ever comparing across buckets, any mismatch tracking previously attached to comparison-site guards disappears unless extracted deliberately.
+
+Replace inline mismatch accumulation with a standalone, observability-only pass that inspects the constructed inventory map for application names present under multiple chart keys across environments.
+Candidate selection stays strictly within single-chart buckets, while the observability pass emits a warning log per divergence and surfaces mismatch state for run metrics.
+Separating detection from selection means reporting changes cannot alter promotion decisions and selection refactors cannot silently blind monitoring.
+
+#### Fitting Mismatch Signals into Existing Metrics
+
+Reporting mismatches through a brand-new metric series (such as a standalone mismatch counter) leaves the signal invisible on existing monitoring dashboards until panels are wired manually.
+Prefer extending the existing run-count metric with a dedicated outcome label value (`outcome="identity_mismatch"`), reusing the labels the success path already sets, filled from the first detected mismatch.
+
+Set `outcome="identity_mismatch"` only when the run finds no promotable candidate across any other application. A chart divergence on one application must not mask a legitimate promotion candidate on another, nor unconditionally overwrite a parity outcome when other evaluations succeeded.
+
+> **Check dashboard filter semantics before adding outcome labels**
+>
+> Verify that error scorecards filter by exact match (`outcome="error"`) rather than excluding known success outcomes.
+> With exact-match error tiles and an unfiltered outcome-distribution panel, adding `outcome="identity_mismatch"` surfaces immediately in the run mix without triggering false error alerts.
+>
+
+#### Supporting Name-Only Consumers with Lossless Flattening
+
+Not all consumers operate on chart-scoped buckets. Drift checks, inventory reports and reverse lookups often key by application name alone.
+
+Expose a dedicated flattening helper on the composite-keyed map that projects name-and-chart entries into a per-name environment map on demand.
+This projection is lossless only when a specific domain invariant holds: a single named application exists in at most one chart per environment.
+Document that invariant on the helper; if the system ever allows two charts under the same application name within the same environment, name-only consumers must disambiguate explicitly instead of flattening.
+
+## Deduplicating Multi-Stage Evaluation Pipelines in Kubernetes Operators
+
+Extract duplicated accessor and CEL evaluation…
+
+When a Kubernetes operator evaluates multiple expression-driven constructs, such as assertions and variable bindings,
+through the same lookup, substitution, compilation, invocation, and evaluation sequence, extract a shared runner that
+reports failures via a small stage enum. This eliminates duplication without collapsing caller-specific status
+semantics, tracing, or result typing.
+
+> **Keep caller semantics out of the shared runner**
+>
+> Passing mode flags, status structs, or caller-specific reason codes into a shared evaluation function recreates branching inside the helper and couples unrelated behaviors. Return the failing stage as a small enum instead, and let each call site own its reasons, messages, spans, and result checks.
+>
+
+#### Recognizing Pipeline Duplication Across Call Sites
+
+In an expression-driven controller, bindings typically resolve before assertions so fetched values become real Common
+Expression Language (CEL) variables rather than text substituted into later expressions. Because both bindings and
+assertions query external state and evaluate a CEL expression, the assertion and binding evaluation functions can each
+open-code roughly 70 lines of identical five-stage plumbing:
+
+1. Accessor lookup
+2. Argument substitution against run parameters and bound variables
+3. CEL expression compilation
+4. Accessor invocation
+5. CEL expression evaluation
+
+Lowering a local cyclomatic-complexity gate, such as tuning `gocyclo` from an unreachable ceiling of 30 down to 10 to
+match CI complexity checks, often surfaces smaller shared steps first. Extracting a shared argument-substitution helper
+(reused across assertions, bindings, and sub-state parameter resolution) and a shared response-shaping helper across HTTP
+accessors cuts complexity incrementally (reducing an assertion runner from 11 to 9 and a recursive precondition walker
+from 17 to 8) before consolidating the full pipeline.
+
+#### Designing the Shared Runner and Stage Enum
+
+Extract the shared five-stage skeleton into a single runner that runs stages sequentially, halts at the first failure,
+and returns a small stage enum alongside the error or evaluated value. Keep the runner unaware of CRD status types,
+closed-enum external reasons, and expected return types.
+
+Keep false-pass defenses inside the shared stages so every caller inherits them:
+
+- Fail on unresolved argument placeholders rather than substituting empty strings, which would query the wrong path and still return a plausible response.
+- Treat empty service selectors as matching nothing rather than resolving to an unrelated service.
+- Reject empty credential values as missing rather than authenticating blank and reporting a downstream 401 as the target's fault.
+
+#### Keeping Caller-Specific Concerns at the Call Site
+
+Returning a stage enum cleanly divides pipeline mechanics from caller policy.
+
+| Responsibility | Shared runner | Assertion caller | Binding caller |
+| --- | --- | --- | --- |
+| Five-stage execution | Runs lookup, substitution, compilation, invocation, and evaluation; stops at first failure | Invokes runner and maps stage enum | Invokes runner and maps stage enum |
+| Status reasons | Returns stage enum and raw error | Maps stages to closed-enum assertion reasons and messages | Maps stages to binding-specific reasons and messages |
+| Control flow | Stateless per call | Independent; failed asserts do not skip siblings | Sequential; a failed binding aborts later bindings and marks asserts as skipped due to unmet preconditions |
+| Typed result handling | Returns raw evaluated CEL value | Enforces boolean result at evaluation time | Extracts string value for later variables |
+| Tracing spans | No caller-specific span lifecycle | Owns assert span status and attributes | Adds resolved bindings to the enclosing definition span |
+
+Separating result typing is necessary in CEL: because accessors return varying shapes, the value is exposed as a dynamic type, so compilation cannot statically reject a non-boolean assertion expression. Compilation stays shared, while boolean validation stays at the assertion call site.
+
+#### Preserving Tracing Span Semantics Around the Runner
+
+When an evaluation run is traced via OpenTelemetry, span status must stay distinct from assertion verdicts. The trace
+uses a root span named for the state definition rather than the generated run object, child spans per walked definition
+(nesting sub-states recursively), child spans per assert, and grandchild spans per accessor call.
+
+At the assertion call site, passing and failing assertion verdicts both represent completed evaluations and report a
+successful span status. Only genuine execution failures (such as accessor errors, expression compilation failures,
+missing parameters, failed bindings, or missing targets) report an error span status. Skipped asserts whose
+preconditions were not met still emit a span marked as a warning rather than disappearing silently, while definition
+spans reflect held versus not-held. Call sites and walkers also stamp run parameters and resolved bindings onto run and
+definition spans, since parameters used only inside a CEL expression never pass through an accessor's argument map.
+
+> **Guard trace IDs against no-op providers**
+>
+> When telemetry is disabled, OpenTelemetry's no-op provider returns an all-zero trace ID. Guard `.status` assignment
+> by checking that the trace ID is valid so placeholder values are never stored, test both states with
+> `go test -shuffle=on`, and keep telemetry initialization non-blocking so exporter errors never block a verdict.
+>
+
+#### Structuring Controller Files for Direct Stage Testing
+
+Pairing runner extraction with splitting oversized controller files by concern makes stage-mapping helpers directly
+reachable in unit tests. For example, breaking a 600-line controller under a 250-code-line cap divides it into
+reconcile loop, precondition walk, assert evaluation, CEL compilation, and status files.
+
+Testing pure and stub-testable helpers with a hand-written accessor stub and an in-memory OpenTelemetry exporter raises
+controller coverage (for example, from 8.8% to 14.0%) without spinning up an `envtest` control plane for every
+transition. Reserve `envtest` for end-to-end reconciliation and status-ownership checks.
+
+#### Verifying Behavioral Invariance During Extraction
+
+Treat runner extraction as a pure refactor verified at each step:
+
+1. Confirm closed-enum reason codes, error-message strings, and `.status` payloads remain unchanged across both callers.
+2. Run `go test` and inspect `gocyclo` numbers after each individual extraction rather than testing only after a batch of edits.
+3. Keep unit tests on subtle boundaries, including dynamic-type evaluation checks, unresolved placeholder failures, and valid versus invalid trace IDs.
+4. Enforce declared coverage floors in configuration so refactors cannot silently drop test coverage under a passing suite.
+
 ## Efficiency Patterns
 
 Optimize automation with idempotency and work…
@@ -2026,7 +2741,7 @@ For CI/CD pipelines, idempotency means:
 
 ### Implementation Patterns
 
-Five patterns for making operations idempotent. Each has tradeoffs; choose based on your constraints.
+Six patterns for making operations idempotent. Each has tradeoffs; choose based on your constraints.
 
 ---
 
@@ -2038,6 +2753,7 @@ Five patterns for making operations idempotent. Each has tradeoffs; choose based
 | [Upsert](upsert.md) | APIs with atomic operations | Not universally available |
 | [Force Overwrite](force-overwrite.md) | Content that can be safely replaced | Destructive if misused |
 | [Unique Identifiers](unique-identifiers.md) | Natural deduplication | ID logic can be complex |
+| [Deduplication](deduplication.md) | Preventing duplicate operations at a boundary | Requires enforcement at the right layer |
 | [Tombstone Markers](tombstone-markers/index.md) | Multi-step operations | Markers need cleanup |
 
 ---
@@ -2080,6 +2796,16 @@ Generate deterministic IDs so duplicate operations target the same resource.
 BRANCH="update-$(sha256sum file.txt | cut -c1-8)"
 ```
 
+##### [Deduplication](deduplication.md)
+
+Enforce at the boundary where the duplicate would otherwise land: storage, request, or event.
+
+```sql
+INSERT INTO subscriptions (tenant_id, plan_code)
+VALUES ($1, $2)
+ON CONFLICT (tenant_id, plan_code) DO NOTHING;
+```
+
 ##### [Tombstone/Marker Files](tombstone-markers/index.md)
 
 Leave markers indicating operations completed.
@@ -2097,7 +2823,9 @@ touch "$MARKER"
 
 ```mermaid
 flowchart TD
-    A[Need idempotency] --> B{API has upsert?}
+    A[Need idempotency] --> K{Preventing a duplicate<br/>at a system boundary?}
+    K -->|Yes| L[Use Deduplication]
+    K -->|No| B{API has upsert?}
     B -->|Yes| C[Use Upsert]
     B -->|No| D{Safe to overwrite?}
     D -->|Yes| E[Use Force Overwrite]
@@ -2109,6 +2837,8 @@ flowchart TD
 
     %% Ghostty Hardcore Theme
     style A fill:#5e7175,color:#f8f8f3
+    style K fill:#fd971e,color:#1b1d1e
+    style L fill:#f92572,color:#f8f8f3
     style B fill:#fd971e,color:#1b1d1e
     style C fill:#a7e22e,color:#1b1d1e
     style D fill:#fd971e,color:#1b1d1e
@@ -2126,13 +2856,14 @@ flowchart TD
 | Creating resources (PRs, branches, files) | [Check-Before-Act](check-before-act.md) |
 | Updating existing resources | [Upsert](upsert.md) or [Force Overwrite](force-overwrite.md) |
 | Operations with natural keys | [Unique Identifiers](unique-identifiers.md) |
+| Preventing duplicate rows, requests, or event handling | [Deduplication](deduplication.md) |
 | Complex multi-step operations | [Tombstone Markers](tombstone-markers/index.md) |
 | API supports atomic operations | [Upsert](upsert.md) |
 
 > **Combine Patterns**
 >
 >
-> Real-world automation often combines multiple patterns. A workflow might use Check-Before-Act for PR creation, Force Overwrite for branch updates, and Unique Identifiers for naming.
+> Real-world automation often combines multiple patterns. A workflow might use Check-Before-Act for PR creation, Force Overwrite for branch updates, Unique Identifiers for naming, and Deduplication at the storage layer underneath it all.
 >
 
 ### Tombstone/Marker Files
@@ -2393,6 +3124,7 @@ Work avoidance uses different techniques depending on what you're checking:
 | [Volatile Field Exclusion](techniques/volatile-field-exclusion.md) | "Did anything meaningful change?" | Version bumps, timestamps |
 | [Existence Checks](techniques/existence-checks.md) | "Does it already exist?" | Resource creation (PRs, branches) |
 | [Cache-Based Skip](techniques/cache-based-skip.md) | "Is the output already built?" | Build artifacts, dependencies |
+| [Matrix Filtering](techniques/matrix-filtering.md) | "Which combinations changed?" | Monorepo matrix builds |
 | [Queue Cleanup](techniques/queue-cleanup.md) | "Should queued work execute?" | Mutex-locked workflows |
 
 See [Techniques Overview](techniques/index.md) for detailed comparisons and when to use each.
@@ -2491,6 +3223,7 @@ Each technique answers a specific question:
 | [Volatile Field Exclusion](volatile-field-exclusion.md) | "Did anything meaningful change?" | Version bumps, timestamps |
 | [Existence Checks](existence-checks.md) | "Does it already exist?" | Resource creation (PRs, branches) |
 | [Cache-Based Skip](cache-based-skip.md) | "Is the output already built?" | Build artifacts, dependencies |
+| [Matrix Filtering](matrix-filtering.md) | "Which combinations changed?" | Monorepo matrix builds |
 | [Queue Cleanup](queue-cleanup.md) | "Should queued work execute?" | Mutex-locked workflows |
 
 ---
@@ -2546,6 +3279,7 @@ flowchart TD
 | Dependency installation | [Cache-Based Skip](cache-based-skip.md) |
 | API state synchronization | [Content Hashing](content-hashing.md) |
 | Generated file deployment | [Volatile Field Exclusion](volatile-field-exclusion.md) |
+| Monorepo builds with many packages | [Matrix Filtering](matrix-filtering.md) |
 | Idempotent workflows with mutex locks | [Queue Cleanup](queue-cleanup.md) |
 
 ---
@@ -3807,8 +4541,6 @@ flowchart TD
 > Some permissions require **organization-level** access. Installing the app on individual repositories won't grant these permissions.
 >
 
-#### Rate Limiting (429 Errors)
-
 ### File Distribution
 
 Automated file distribution across multiple repositories using GitHub Actions and GitHub Apps.
@@ -4484,7 +5216,7 @@ jobs:
         run: |
           SUSPENDED=$(gh api /app/installations --jq '
             [.[] | select(.suspended_at != null) | .account.login] |
-            join(", ")
+            join(", ")')
 
           if [ -n "$SUSPENDED" ]; then
             echo "::warning::Suspended installations: $SUSPENDED"
@@ -4978,8 +5710,6 @@ if __name__ == '__main__':
     app.run(debug=True)
 ```
 
-#### Device Flow
-
 ### Token Lifecycle Management
 
 Installation tokens expire after 1 hour. Long-running workflows require refresh strategies, caching patterns, and rate limit awareness to maintain continuous operation.
@@ -5281,8 +6011,6 @@ jobs:
           gh api repos/adaptive-enforcement-lab/${{ matrix.repo }}
 ```
 
-#### Token Caching Patterns
-
 ### Work Avoidance in GitHub Actions
 
 Apply [work avoidance patterns](../../../../patterns/efficiency/work-avoidance/index.md) to skip unnecessary CI/CD operations.
@@ -5378,6 +6106,304 @@ on:
 - [Work Avoidance Pattern](../../../../patterns/efficiency/work-avoidance/index.md) - Conceptual pattern and techniques
 - [File Distribution](../file-distribution/index.md) - Applies these patterns at scale
 - [Idempotency](../file-distribution/idempotency.md) - Complementary pattern for safe reruns
+
+## Governance Patterns
+
+Vendor-neutral governance patterns for audit logging…
+
+Governance patterns enforce accountability over who can act, what they are allowed to do, and what record exists once they have acted.
+They are vendor-neutral by design.
+The underlying platform, whether a managed cloud, a self-hosted cluster, or a hybrid estate, changes which service produces the logs or issues the credentials.
+The pattern itself does not change.
+
+This page frames four governance patterns as a single family: audit logging, credential rotation, ownership and criticality tagging, and least privilege.
+Each section below states the principle in vendor-neutral terms, then links to a concrete page on this site that shows the principle implemented against a specific platform.
+
+> **Why this page links out instead of duplicating**
+>
+> The implementation detail for each pattern already exists elsewhere on this site, written against a specific platform.
+> This page does not repeat that detail. It names the shared principle once and points to the concrete page for the how-to.
+>
+
+#### Audit Logging
+
+Every privileged action must produce an immutable, attributable record, whether it changes infrastructure, reads a secret, or modifies access control.
+The record needs an actor, a timestamp, and the action taken.
+It also needs to live somewhere the actor who performed the action cannot alter or delete it.
+Without that record, an incident response team reconstructs events from memory instead of evidence.
+
+The pattern holds regardless of which logging backend collects the events.
+What matters is that the sink is append-only or write-once, that it captures both control-plane and data-plane operations, and that retention covers the compliance window that applies to the workload.
+
+The full pattern, record structure, control-plane and data-plane collection, append-only sinks, retention, and evidence generation, is documented at [Audit Logging](audit-logging/index.md). See it applied to a managed Kubernetes control plane: [Audit Logging](../../secure/cloud-native/gke-hardening/iam-configuration/audit-logging.md).
+
+#### Ownership and Criticality Tagging
+
+A resource without an owner is a resource nobody fixes at 3am. Every resource needs two independent labels: which team is responsible for its lifecycle, and how much damage its failure causes.
+Ownership routes the page to the right team instead of starting a scavenger hunt.
+Criticality sets the response urgency and gives planning discussions an objective basis for prioritizing investment.
+
+The pattern holds regardless of where the labels physically live.
+Kubernetes labels, repository metadata, and a CMDB all carry the same two-axis taxonomy; only the storage mechanism changes.
+What matters is that the tags are enforced at admission, not applied once and left to drift as ownership changes.
+
+See it applied as a taxonomy: [Resource Ownership and Criticality Tagging](ownership-tagging/index.md).
+See it enforced: [Kyverno Mandatory Labels Templates](../../enforce/policy-as-code/template-library/kyverno/labels.md).
+
+#### Credential Rotation
+
+Credentials lose their trustworthiness the longer they remain unrotated.
+A long-lived key that leaks grants an attacker indefinite access.
+A key that rotates on a fixed schedule bounds the damage to a known window.
+Rotation is not a one-time hygiene task.
+It is a scheduled, automated process with a defined cadence, a validation step that confirms the new credential works before the old one is revoked, and a rollback path if it does not.
+
+The pattern applies to any credential type: API keys, service account keys, signing certificates, or app-specific private keys.
+The rotation mechanism differs by platform, but the requirement, automated rotation on a fixed schedule with verified cutover, does not.
+
+The full pattern, including the automated issue-validate-revoke sequence and when to eliminate a credential entirely instead of rotating it, is documented at [Credential Rotation at Scale](../../secure/credential-management/rotation/index.md).
+See it applied to GitHub App private keys: [Credential Rotation and Security](../../secure/github-apps/storing-credentials/rotation-security.md).
+
+#### Least Privilege
+
+Access should be scoped to exactly what a task requires, nothing more.
+Every permission granted beyond that scope is unmeasured risk sitting idle until it is either misused or exploited.
+Least privilege is enforced by granting fine-grained roles instead of broad administrative ones, by scoping permissions to the smallest resource boundary available, and by treating any wildcard or catch-all grant as a finding, not a convenience.
+
+The pattern is identical across identity systems.
+Define the minimal role for each actor class, bind it narrowly, and review the bindings on a schedule rather than assuming they stay correct forever.
+
+See it applied to IAM roles on a managed Kubernetes cluster: [Least Privilege Roles](../../secure/cloud-native/gke-hardening/iam-configuration/least-privilege-roles.md).
+
+#### Related Content
+
+- [Secure-by-Design Pattern Library](../security/secure-by-design/index.md): Zero trust, defense in depth, least privilege, and fail secure at the architecture layer
+- [The Last Service Account Key](../../blog/posts/2026-01-05-last-service-account-key.md): The incident that motivated the audit logging, credential rotation, and least privilege patterns
+- [The Untagged Outage](../../blog/posts/2026-08-12-untagged-outage.md): The incident that motivated the ownership and criticality tagging pattern
+
+### Audit Logging
+
+An audit log is only useful in an incident if it can answer four questions without ambiguity: who did it, when, what did they do, and what did they do it to. Miss any one of those fields and the record becomes a lead instead of evidence.
+
+#### What a Record Must Contain
+
+Every audit record needs, at minimum:
+
+- **Actor**: the identity that performed the action. A user, a service account, a workload identity, a CI job. Not a shared credential that maps to a dozen humans.
+- **Timestamp**: in UTC, with enough precision to sequence events against other systems.
+- **Action**: the specific operation. `role.grant`, `secret.read`, `firewall.rule.delete`. Generic verbs like "modified" are not enough; log the exact API call or command that ran.
+- **Target resource**: the fully qualified identifier of what was acted on. A project ID, a namespace, a secret name, a resource path.
+
+```json
+{
+  "timestamp": "2026-08-23T14:02:11Z",
+  "actor": "serviceAccount:deploy-pipeline@example-project",
+  "action": "iam.roles.grant",
+  "target": "projects/example-project/roles/editor",
+  "source_ip": "10.0.4.12",
+  "request_id": "8f3a2c1e"
+}
+```
+
+That schema answers the four questions. It does not, on its own, make the record trustworthy.
+
+##### Immutability Is the Point, Not a Bonus
+
+"The actor performed the action" is a claim. It only becomes evidence if the actor who performed it has no ability to edit or delete the record afterward.
+
+An attacker who compromises a credential and can also reach the log store simply deletes the trail behind them. A privileged insider who makes an unauthorized change can do the same thing.
+
+> **Write access to the log is a privileged permission**
+>
+> Treat write access to the audit trail as a permission with a blast radius that exceeds most of the actions the trail is meant to record. Nobody who can be the subject of an audit record should be able to alter it.
+>
+
+#### Collection: Control Plane and Data Plane
+
+Two categories of events matter, and teams routinely wire up only one of them.
+
+**Control-plane events** capture changes to configuration, permissions, and infrastructure: a role granted, a firewall rule changed, a secret rotated, a cluster's RBAC policy updated. These answer "who changed what the system is allowed to do."
+
+**Data-plane events** capture interaction with the data itself: a record read, a file downloaded, a query executed against a production database. These answer "who touched what the system actually holds."
+
+A team that only logs control-plane events can prove who has access to a resource, but not who used that access. A team that only logs data-plane events can prove data was read, but not who granted the reader permission to read it in the first place.
+
+An incident almost always needs both records: the credential-rotation event that granted access, and the data-access event that followed it.
+
+Wire up both collection paths from day one. Retrofitting data-plane logging after an incident means the incident itself has no record.
+
+#### Sink Requirements
+
+The destination for audit events has to satisfy one non-negotiable property: append-only or write-once. A mutable log is not an audit log. It is a log that happens to be accurate until someone with write access decides it shouldn't be.
+
+Common patterns that satisfy this:
+
+- **Write-once object storage** with object-lock or retention-lock enabled, so objects cannot be overwritten or deleted before a configured retention period expires, even by an account with delete permissions.
+- **Dedicated log aggregation** (a SIEM or centralized logging platform) with delete and modify permissions restricted to a small, separately audited administrative group, ideally requiring a second approver for any retention-policy change.
+- **Separate trust boundary for the sink**: the identity that writes application logs should not be the identity that can administer the audit log store. If a workload's credentials are compromised, the attacker should not inherit the ability to tamper with the record of that compromise.
+
+The specific backend, whether it's a managed logging service, a self-hosted aggregator, or object storage with a retention lock, is an implementation detail. The requirement, write-once storage with restricted administrative access, is not.
+
+#### Retention
+
+Retention should match the compliance obligation that applies to the workload, not a default the logging platform shipped with. Frameworks vary widely. Some require months of retention, others require multiple years, and the right number depends on which framework governs the data and jurisdiction involved.
+
+Two practical rules apply regardless of the specific number:
+
+- Set retention at the sink, not in application code. A retention policy enforced by the storage layer survives application redeployments; one enforced by a script does not.
+- Tier, don't delete early. Moving older logs to cheaper storage classes keeps long retention affordable without shortening the window auditors can query.
+
+Look up the specific retention period your compliance framework requires before configuring the sink. Don't guess, and don't copy a number from an unrelated project.
+
+#### Compliance Evidence Generation
+
+Raw audit logs are not what an auditor wants to see. An auditor wants a structured artifact that proves a specific control operated correctly over a specific period: every privileged role grant reviewed, every access change tied to an approved change request, every log line accounted for.
+
+Turning raw events into that artifact means:
+
+- **Structured export** on a schedule, filtered to the control being evidenced, rather than a raw log dump the auditor has to interpret.
+- **Periodic compliance reports** generated automatically from the audit trail, not compiled by hand the week before an audit.
+- **Chain of custody** from raw event to report, so the report itself can be verified against the underlying log rather than trusted on its face.
+
+The [Audit Evidence Collection](../../../enforce/audit-compliance/audit-evidence.md) pattern covers this in more depth: what to collect, how to automate the collection, and how to make the resulting evidence retrievable when an auditor asks for it.
+
+#### Security Event Correlation
+
+Audit logs are not just a compliance artifact. They feed detection.
+
+A single audit event is rarely suspicious on its own. A credential rotation happens routinely. A privilege grant happens routinely. What matters is correlation.
+
+An unexpected credential rotation followed within minutes by an unexpected privilege escalation, on an account that doesn't normally perform either action, is a pattern worth alerting on even though each individual event would pass unnoticed.
+
+This is a pointer, not a SIEM tutorial. Feed control-plane and data-plane audit events into whatever detection or correlation system your security team already runs, and make sure the actor, action, and target fields above are structured consistently enough for that system to join events across sources.
+
+#### Related
+
+- [Governance Patterns](../index.md): the governance pattern family this article belongs to
+- [Audit Logging](../../../secure/cloud-native/gke-hardening/iam-configuration/audit-logging.md): see this pattern applied to a managed Kubernetes control plane
+- [Audit Evidence Collection](../../../enforce/audit-compliance/audit-evidence.md): turning collected evidence into auditor-consumable artifacts
+- [The Last Service Account Key](../../../blog/posts/2026-01-05-last-service-account-key.md): the incident that motivated this pattern
+
+### Resource Ownership and Criticality Tagging
+
+#### The problem
+
+Unlabeled infrastructure turns an incident into a scavenger hunt. The first
+question a responder asks is not "how do we fix this" but "who owns this."
+Minutes burn on Slack searches and tribal memory before mitigation even
+starts. The same gap shows up outside incidents: resource-allocation and
+planning discussions have no objective signal for what deserves investment
+first, because nothing on the resource says how much it matters.
+
+Tags fix this only if they carry the right information and stay current.
+A `team` label with no update path drifts the moment a reorg happens. A
+severity field with no shared definition means every team invents its own
+scale. The taxonomy below fixes both the shape of the data and how it gets
+used.
+
+#### The taxonomy
+
+Two independent axes cover the operational questions that matter. Keep them
+separate: a resource's owner and its blast radius do not move together, and
+conflating them produces a label that answers neither question well.
+
+##### Ownership group
+
+Ownership maps a resource to the **team** responsible for its lifecycle, not
+an individual. People rotate off projects, change roles, and leave
+companies. A resource tagged to a person becomes orphaned the day that
+person's access is revoked. A resource tagged to a team survives membership
+churn because the team, not any one member, holds the pager.
+
+Pick a group identifier that already exists in your org structure, an
+on-call rotation name, a team topic in your identity provider, whatever your
+paging tool routes on, and use it consistently as the tag value. Consistency
+matters more than the specific naming scheme.
+
+##### Criticality tier
+
+Criticality categorizes blast radius: what breaks, for whom, if this
+resource fails. A concrete four-tier scale keeps the categorization
+tractable without collapsing real differences in impact:
+
+| Tier | Definition | On-call urgency | SLA implication |
+| --- | --- | --- | --- |
+| `mission-critical` | Direct, immediate revenue or safety impact if unavailable | Page immediately, any hour | Tightest recovery target the org defines |
+| `business-critical` | Blocks a core workflow but has a manual fallback | Page during business hours, escalate after hours if sustained | Same-day recovery target |
+| `supporting` | Degrades a secondary capability; core workflows keep running | Ticket, work next business day | Best-effort, tracked but not paged |
+| `safe-to-degrade` | Internal tooling, sandboxes, or fully redundant instances | No page; fix on availability | No SLA |
+
+Four tiers is a starting point, not a mandate. What matters is that every
+team in the org uses the same scale with the same definitions, so a
+`business-critical` tag means the same thing in every namespace and every
+repository.
+
+#### Where the labels live
+
+The taxonomy is vendor-neutral. The mechanism that carries it is not, and it
+varies by what you're tagging:
+
+- **Kubernetes workloads** — labels and annotations on the resource itself
+  (`ownership-group`, `criticality-tier`), queryable with `kubectl` and
+  usable as selectors in policy and dashboards.
+- **Repositories** — `CODEOWNERS` for ownership, and repository topics or a
+  metadata file for criticality, since git hosting platforms don't have a
+  native criticality field.
+- **A CMDB or service catalog**, if one exists — often the source of truth
+  that the other two mechanisms sync from or validate against.
+
+Don't force one mechanism to do all three jobs. A Kubernetes label answers
+"who owns this workload" at runtime; a service catalog answers "what depends
+on this" for planning. Use the mechanism the question actually needs.
+
+For a concrete GCP example of the mechanism varying, see [Config Connector](config-connector.md): the cloud project resource has no `spec.labels` field, so ownership and criticality tags have to propagate from `metadata.labels` instead.
+
+#### Enforcement
+
+A taxonomy with no enforcement rots. Labels get set once at resource
+creation, and the next migration, fork, or copy-paste drops them silently.
+By the time an incident needs the label, it's gone.
+
+Enforce ownership and criticality tags the same way you'd enforce any other
+required metadata: reject the resource at admission time if the tags are
+missing or don't match an allowed value set.
+
+See it enforced: [Kyverno Mandatory Labels Templates](../../../enforce/policy-as-code/template-library/kyverno/labels.md).
+
+#### Operational payoff
+
+The taxonomy only earns its keep if it drives real decisions, not just
+dashboards nobody reads.
+
+- **On-call escalation routing** — the ownership group tag is the input to
+  the paging system's routing table. An alert on a resource resolves
+  directly to the responsible team's rotation, no manual lookup required.
+- **Incident response urgency** — the criticality tier tag sets response
+  posture the moment an alert fires. A `mission-critical` page gets an
+  incident commander; a `supporting` alert gets a ticket. Responders stop
+  guessing how hard to push.
+- **Resource and investment prioritization** — during planning, criticality
+  tier gives a defensible ranking for where resilience and performance work
+  goes first. `mission-critical` systems get the redundancy budget before
+  `safe-to-degrade` ones do, and that ordering is auditable instead of
+  political.
+
+#### Start small
+
+> **Enforce a narrow taxonomy before widening it**
+>
+> Don't try to tag every resource with every attribute in the first pass.
+> Ship ownership and criticality tags on the systems that page someone
+> when they break, verify the routing and escalation logic actually
+> reads the tags correctly, then widen coverage. A partial taxonomy
+> that's enforced beats a complete one that's aspirational.
+>
+
+#### Related
+
+- [Governance Patterns](../index.md): The framing page for this pattern family
+- [Kyverno Mandatory Labels Templates](../../../enforce/policy-as-code/template-library/kyverno/labels.md): The enforcement mechanism for this taxonomy
+- [The Untagged Outage](../../../blog/posts/2026-08-12-untagged-outage.md): The incident that motivated this pattern
 
 ## Reliability
 
@@ -5559,6 +6585,153 @@ And: [Observable metrics that validate behavior]
 
 ## Security
 
+### Gated Certificate Operator Promotion
+
+Certificates are identity. Promoting a `cert-manager` `Certificate` from staging to production without a gate is the same mistake as merging to `main` without a review. The blast radius is just bigger: every mTLS connection in the fleet.
+
+This pattern combines three primitives you likely already run: cert-manager for issuance, Kyverno for admission-time policy, and GitHub Environments for human approval. None of them is new. The pattern is wiring them into a single promotion path that cannot be skipped.
+
+> **Separation of Duties, Enforced Not Requested**
+>
+> The operator who requests a certificate promotion must not be the operator who approves it into production. Don't write that rule in a runbook. Encode it in a required reviewer list and let GitHub reject the merge if it is violated.
+>
+
+#### The Three Gates
+
+| Gate | Mechanism | What It Blocks |
+| :--- | :--- | :--- |
+| **Admission** | Kyverno `ClusterPolicy` | Certificates issued by an unapproved `ClusterIssuer`, missing renewal windows, or targeting production namespaces without the right labels |
+| **Approval** | GitHub Environment with required reviewers | A promotion PR merging into the production overlay without a second, independent sign-off |
+| **Audit** | cert-manager events plus GitHub deployment history | Silent, untracked certificate rotation with no linked change |
+
+##### Gate 1: cert-manager issues, Kyverno validates
+
+Certificates flow through cert-manager's `Certificate` and `ClusterIssuer` pair. The promotion gate is not in cert-manager itself. It is in what Kyverno allows onto the cluster.
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: payments-api-tls
+  namespace: prod-payments
+spec:
+  secretName: payments-api-tls
+  duration: 2160h # 90d
+  renewBefore: 360h # 15d
+  issuerRef:
+    name: prod-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+  dnsNames:
+    - payments-api.internal.example.com
+```
+
+Kyverno gates what `issuerRef` is even legal in a production namespace. A staging certificate pointed at `prod-ca-issuer` never reaches the cluster:
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: restrict-production-issuers
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+    - name: block-non-prod-issuer-in-prod-namespace
+      match:
+        resources:
+          kinds:
+            - Certificate
+          namespaceSelector:
+            matchLabels:
+              environment-tier: production
+      validate:
+        message: >-
+          Certificates in production namespaces must reference an approved
+          production ClusterIssuer. Staging and dev issuers are not promoted.
+        pattern:
+          spec:
+            issuerRef:
+              kind: ClusterIssuer
+              name: "prod-*"
+```
+
+That single rule is the technical half of gated promotion. No operator, however senior, can hand-apply a certificate against the wrong issuer in a production namespace. The policy enforces the boundary. Nobody has to remember it.
+
+See the full set of production-ready rules in the [Kyverno policy template library](../../../enforce/policy-as-code/template-library/kyverno/index.md). Start in `audit` mode, watch violations for 48 hours, then flip to `enforce`.
+
+##### Gate 2: GitHub Environment as the human checkpoint
+
+Admission control stops a bad manifest from running. It does not stop someone from opening the PR that changes `issuerRef` to `prod-ca-issuer` in the first place.
+
+That is a human decision, and it needs a human gate: a GitHub [Environment](https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment) with required reviewers on the production overlay.
+
+```yaml
+### .github/workflows/promote-certificate.yml
+name: Promote Certificate Manifest
+on:
+  pull_request:
+    paths:
+      - "clusters/prod/**/certificate.yaml"
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment:
+      name: production-pki
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply via GitOps sync
+        run: ./scripts/sync-certificate.sh clusters/prod
+```
+
+`production-pki` is configured with required reviewers who are not the PR author, and, critically, not the same identity that manages the `ClusterIssuer` secret. That is the separation of duties from the note above, made structural instead of procedural.
+
+Configure it the same way you would configure any tiered production repo. See [Branch Protection Enforcement Patterns](../../../enforce/branch-protection/index.md) for the tiering model (Standard, Enhanced, Maximum) and how to apply it consistently across a fleet of repos, not just one.
+
+##### Gate 3: audit trail, not a wiki page
+
+Both gates above emit their own evidence for free:
+
+- Kyverno policy reports (`kubectl get cpolr`) show every certificate that was evaluated and why it passed or failed.
+- The GitHub Environment's deployment history shows who approved the promotion, when, and against which commit.
+
+Wire both into whatever log aggregation you already run. Do not build a fourth system to track promotions. The two you already have are the audit trail, if you stop discarding their output.
+
+#### Putting It Together
+
+```mermaid
+graph LR
+    A[Operator opens PR: cert manifest to prod overlay] --> B{GitHub Environment<br/>required reviewer}
+    B -- rejected --> A
+    B -- approved --> C[GitOps sync applies Certificate]
+    C --> D{Kyverno admission check}
+    D -- fails --> E[Rejected: bad issuerRef or missing labels]
+    D -- passes --> F[cert-manager issues certificate]
+    F --> G[Policy report + deployment history = audit trail]
+
+    style A fill:#65d9ef,color:#1b1d1e
+    style B fill:#fd971e,color:#1b1d1e
+    style C fill:#a7e22e,color:#1b1d1e
+    style D fill:#fd971e,color:#1b1d1e
+    style E fill:#f92572,color:#1b1d1e
+    style F fill:#a7e22e,color:#1b1d1e
+    style G fill:#65d9ef,color:#1b1d1e
+```
+
+Neither gate alone is sufficient. Kyverno without the reviewer gate means a bad manifest gets a fast, automated rejection. But nothing stopped the operator from trying in the first place, and a same-day retry with a slightly different pattern could slip through.
+
+The reviewer gate without Kyverno means trusting a human to catch a YAML diff under time pressure.
+
+Together, the human decides whether a promotion should happen at all, and the cluster refuses to apply anything the policy does not recognize as legitimate, even if the reviewer missed it.
+
+#### Related Patterns
+
+- [Kyverno Policy Templates](../../../enforce/policy-as-code/template-library/kyverno/index.md): the full admission-control library.
+  Includes image validation and network policy gates that pair with certificate enforcement.
+- [Branch Protection Enforcement Patterns](../../../enforce/branch-protection/index.md): tiered protection and required-reviewer configuration for the human half of the gate.
+- [Fail Secure](../secure-by-design/fail-secure.md): the underlying principle. A rejected promotion should fail closed, not fall back to the last-known-good certificate silently.
+
 ### Secure-by-Design Pattern Library
 
 Building security into architecture from the ground up, not bolting it on afterward. These patterns enforce security properties at the application, network, and admission control layers, making violations visible and costly.
@@ -5656,3 +6829,201 @@ Verification checklist before deployment:
 ---
 
 *Security by design, not by accident. Enforce properties through architecture, not documentation.*
+
+## Serializing Event-Driven Collector Workflows with Mutexes and Checksums
+
+Pair a namespace-scoped workflow mutex with…
+
+Serializing overlapping event-driven collector workflows with a namespace-scoped mutex paired with checksum-based work avoidance eliminates concurrent write races on shared artifact storage while keeping burst drain times predictable.
+
+> **Verify single-producer ownership before using a namespace-scoped lock**
+>
+> A workflow mutex coordinates only runs managed by a single controller in one namespace.
+> That scope closes write races only when the storage prefix is per-environment and one workflow template is its sole writer; any second writer under another namespace or controller bypasses the lock and reopens the race.
+>
+
+#### Why Sync-Driven Collectors Race on Shared Storage
+
+Event-driven collectors attached to cluster-wide GitOps sync triggers execute in overlapping bursts whenever multiple applications reconcile together. Live sync waves routinely launch three runs in a single minute or four runs within four minutes.
+
+When overlapping runs publish to the same shared storage prefix, destructive replacement behavior in storage plugins causes concurrent writers to collide.
+A plugin that recursively removes the target directory before writing new files triggers intermittent cleanup failures when another run is writing to that path.
+Because the race depends on timing, one four-run burst can succeed completely while a three-run burst hours later loses a run.
+
+#### Serializing Bursts with a Namespace-Scoped Lock
+
+Adding a namespace-scoped mutual-exclusion lock to the workflow template ensures only one collector writes to the environment's storage prefix at a time. Blocked runs queue and wait instead of failing, acquiring the lock sequentially as each holder finishes.
+
+Serialization alone would build slow backlogs if every queued run repeated full rendering and downstream publication.
+Pairing the lock with checksum-based work avoidance turns queued duplicates into cheap no-ops: once a waiting run acquires the lock against an unchanged cluster, it confirms the digest matches and exits without re-rendering.
+At roughly ninety seconds per run, a four-deep burst drains in about six minutes without errors.
+
+#### Computing Stable Checksums Across Volatile Cluster State
+
+Detecting inventory changes by diffing raw output bytes in an external wrapper is brittle. Instead, compute a stable, order-independent SHA-256 digest over the collected resources directly inside the collector, stripping volatile reconciliation metadata before hashing.
+
+Validate exclusions empirically against a live cluster rather than guessing.
+Two runs executed fifteen seconds apart against an unchanged cluster disagreed on sixty percent of assets before excluding per-run capture timestamps, cluster revision numbers, specification-change counters, server-side field-ownership records, and live runtime state blocks.
+
+Handle each baseline condition explicitly so errors never degrade into silent fallbacks:
+
+| Baseline Condition | Expected Behavior | Rationale |
+| :--- | :--- | :--- |
+| Prior digest absent | Treat estate as changed and render | Supports an environment's first run cleanly |
+| Prior digest matches current digest | Skip rendering and succeed | Turns duplicate sync runs into cheap no-ops |
+| Prior digest differs | Render output and publish updates | Captures genuine inventory changes |
+| Prior digest malformed | Fail loudly during baseline comparison | Prevents silent fallback from hiding corruption |
+| Zero assets collected | Refuse publication and fail | Preserves the non-empty inventory invariant |
+
+Provide an override option so operators can force re-rendering when needed, while continuing to publish the raw collection snapshot even when rendering is skipped.
+
+#### Aligning Comparison with Workflow Artifact Staging
+
+In Argo Workflows, automatic input-artifact staging mounts declared inputs into the step's main container and staging sidecar, never into user-defined init containers.
+Referencing the engine's synthesized input volume manually from an init container fails validation because that volume is created only for the main container.
+
+> **Compare digests in the main container, not an init container**
+>
+> If the collection binary runs as an init container and tries to read a fetched prior digest, it never sees the downloaded file; back-to-back runs with identical digests both report changes.
+> Have the init container collect resources and write the current digest, and move baseline comparison into the main rendering container where input artifacts mount automatically.
+>
+
+Mark both the prior-digest input and rendered-report output as optional so first runs and unchanged runs succeed cleanly. Treat an empty file or placeholder directory at the baseline path as no baseline to handle Kubernetes mount edge cases.
+
+Where storage contracts require a standalone file for the asset stream, publish two file-mode artifacts: the asset stream at its contracted key and a checksum sidecar at a stable key for the next run to fetch.
+For directory-mode reports, match the local output directory's final path name to the destination key's final segment to avoid nested-path bugs.
+
+#### Gating Downstream Dispatch on an Explicit Change Verdict
+
+Downstream consumers, such as a build baking the latest report into a container image, should not infer changes from whether an output directory is empty. Have the rendering stage write a literal boolean verdict to disk and expose it as a step output parameter.
+
+Write the verdict on both branches, writing it only after rendering succeeds on the changed path so partial runs never trigger consumers. Default the parameter to negative when the file is absent: a missing file means the step crashed before deciding, and crashed runs must not dispatch rebuilds.
+
+When downstream work needs credentials held in a platform namespace, create a workflow in that target namespace using narrow cross-namespace RBAC owned by the collector's chart rather than copying secrets or maintaining a central caller registry.
+
+#### Tightening Retention and Hygiene for High-Frequency Runs
+
+Cluster-wide sync triggers fire frequently and most runs skip rendering, so omitting retention lets admission policies inject long defaults like twelve-hour retention and delayed pod deletion. Those defaults leave hours of skipped runs in Kubernetes state storage.
+
+Declare tight retention on the template: sixty seconds on success, one hour on failure, and immediate pod cleanup on success. Declare retention and pod cleanup together so strict policies do not reject partial declarations, while leaving artifact cleanup disabled on persisted outputs.
+
+Declare trigger parameters with defaults so manual submissions validate overrides while standalone runs need no flags, and keep inline comments brief by moving full rationale into operator documentation.
+
+## Using Composite Keys for Reliable Application Identification
+
+A composite key, combining application name…
+
+Employing a composite key made of an application's name and its packaging chart
+identifier is the most reliable method for uniquely identifying a deployable
+service within the platform's GitOps-based promotion process.
+
+This practice ensures that automated tooling correctly compares and selects
+software versions for promotion between environments, particularly during
+complex migrations or when multiple application variants exist under a common name.
+
+#### The Risk of Ambiguous Identity
+
+Identifying an application solely by its name is fragile and can lead to serious
+deployment errors. The name, while convenient, is often not unique enough for
+automation to act upon safely. A common failure mode occurs when an application
+is being migrated from one packaging format to another. For example, this could
+be from a large, multi-service "shared-services-chart" to a new, dedicated
+"standalone-service-chart".
+
+A real-world incident demonstrated this risk. An application named `legacy-service`
+was being migrated. In the production environment, it still used the old shared
+chart, while development and staging environments had already adopted the new
+standalone chart. The automated promotion system, keyed only on the name
+`legacy-service`, saw the two different versions in different environments as
+comparable instances of the same entity. It incorrectly identified the older
+version from the production environment's shared chart as a valid promotion
+candidate for the staging environment, which was already on a newer, completely
+different chart. This created an invalid promotion pull request that, if merged,
+would have caused a significant service regression.
+
+#### The Solution: A Composite Key
+
+The fundamental fix was to change the application data model to enforce
+uniqueness at a structural level. Instead of a simple string, the primary
+identifier for an application in the central `Application Inventory Map` became
+a composite key combining both the application's `name` and its `package chart
+identifier`.
+
+This `CompositeKey{Name, Chart}` structure makes it impossible for the system to
+confuse two applications that happen to share a name but are based on different
+underlying packages. At data-collection time, a same-named application deployed
+from two different charts is correctly bucketed into two separate, distinct
+entries in the inventory. Any subsequent comparison or analysis inherits this
+fundamental separation.
+
+#### How the Composite Key Works in Practice
+
+The implementation resides within the platform's `deployment automation toolkit`.
+The logic that builds the `Application Inventory Map` was updated to key its
+central map object on the new `CompositeKey` struct.
+
+When the toolkit scans environments, it now extracts both the application
+controller's resource name and the name of the packaging chart it depends on.
+For example, `legacy-service` from the `shared-services-chart` and
+`legacy-service` from the `standalone-service-chart` are treated as two
+entirely different objects from the very beginning.
+
+This means that logic downstream, like the promotion candidate selector, no longer
+needs to perform complex, after-the-fact checks to detect and reject cross-chart
+comparisons. The data model itself prevents this class of error from ever being
+constructed. The risk is eliminated at the source.
+
+!!!warning
+A composite key strategy is only effective if both components of the key are
+consistently and accurately populated. Ensure that all deployment manifests
+and configuration files reliably declare both the application name and the
+correct packaging chart. An empty or incorrect chart value will revert the system
+to ambiguous, name-only identification for that component.
+
+#### Benefits for Automated Promotions
+
+Adopting the composite key had immediate and significant benefits for the
+reliability of the automated promotion process.
+
+1.  **Eliminated False Positives:** The primary benefit was the complete
+    elimination of incorrect promotion proposals caused by chart migrations
+    or name collisions. The system no-longer proposes "promoting" a version
+    from an old chart onto a new one.
+2.  **Simplified Promotion Logic:** The initial, emergency fix for the
+    `legacy-service` incident involved adding defensive code to the promotion
+    tool to explicitly check if the source and target applications had
+    matching chart identifiers. Once the underlying data model was fixed, this
+    comparison-site guard became redundant and was removed. A simpler data model
+    leads to simpler, more maintainable application code.
+3.  **Improved Observability:** When mismatches were detected by the old
+    guard-rail logic, it was difficult to distinguish a genuine "at parity"
+    state from a "mismatched chart" state. By keying on the composite identity,
+    the system now has a clear and unambiguous view of each unique application
+    instance, making status reporting and dashboards more accurate.
+
+#### Handling Legacy Consumers
+
+Not every tool that consumes the application inventory needs chart-level
+specificity. For use cases like simple reporting or generating a list of all
+deployed services by name, forcing consumers to handle the new composite key
+would create unnecessary friction.
+
+!!!tip
+To maintain backward compatibility and ease adoption, the `Application Inventory
+Map` provides a helper method, `FlattenByName()`. This function flattens the detailed,
+composite-keyed map into a simpler view keyed only by application name. This
+provides a stable interface for legacy tools while allowing new, context-aware
+tools to benefit from the more precise data model.
+
+#### A Comparison of Identification Models
+
+The shift to a composite key represents a move from an ambiguous to a specific
+model of application identity. The practical difference is most clear when
+shown side-by-side.
+
+| Aspect | Single Key Model (`appName`) | Composite Key Model (`appName`, `chart`) |
+| --- | --- | --- |
+| **Data Structure** | `map[string]ApplicationState` | `map[CompositeKey]ApplicationState` |
+| **Handling Migrations** | Ambiguous. Sees `app-A` (v1 chart) and `app-A` (v2 chart) as the same entity, leading to incorrect version comparisons. | Unambiguous. Sees two distinct entities, `(app-A, v1-chart)` and `(app-A, v2-chart)`. No comparison is possible. |
+| **Risk Profile** | High risk of invalid promotion proposals during any chart refactoring or migration. Requires complex, brittle guard rails. | Low risk. The data model structurally prevents invalid cross-chart comparisons. |
+| **Code Complexity** | Pushes complexity to consumers, which must perform their own validation checks before acting on the data. | Centralizes complexity in the data model, providing a safe and simple view to consumers. |
