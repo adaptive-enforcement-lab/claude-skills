@@ -200,7 +200,7 @@ Production-ready workflows demonstrating all security patterns. Copy-paste templ
 - Deployment workflow with OIDC and approvals
 - Security scanning workflow
 
-[**Explore Examples →**](examples/ci-workflow/index.md)
+[**Explore Examples →**](examples/index.md)
 
 ## Quick Start
 
@@ -231,8 +231,10 @@ jobs:
 
       # (5) Validate inputs before use
       - name: Run tests
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          if [[ "${{ github.event.pull_request.title }}" =~ ^[a-zA-Z0-9\ \-]+$ ]]; then
+          if [[ "$PR_TITLE" =~ ^[a-zA-Z0-9\ \-]+$ ]]; then
             npm test
           else
             echo "Invalid PR title format"
