@@ -64,7 +64,7 @@ jobs:
       # SECURITY: Verify tag signature if commit signing enforced
       - name: Verify tag signature
         run: |
-          git verify-tag ${{ github.ref_name }} || {
+          git verify-tag "$GITHUB_REF_NAME" || {
             echo "::error::Tag signature verification failed"
             exit 1
           }
@@ -161,7 +161,7 @@ jobs:
     steps:
       - name: Download release artifacts
         run: |
-          gh release download ${{ github.ref_name }} \
+          gh release download "$GITHUB_REF_NAME" \
             --repo ${{ github.repository }} \
             --dir verification/
         env:
@@ -204,33 +204,13 @@ permissions:
   contents: read
 
 jobs:
-  # Job 1: Build with SLSA provenance generator
-  # SECURITY: Uses official SLSA generator (isolated build with provenance)
+  # Job 1: Build release artifact and hash it
   build:
-    permissions:
-      id-token: write   # Generate OIDC tokens
-      contents: write   # Upload assets to release
-      actions: read     # Read workflow metadata
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.0.0
-    with:
-      # SECURITY: Build command runs in isolated environment
-      compile-generator: true
-      # Artifact paths to attest
-      base64-subjects: |
-        {
-          "name": "binary-linux-amd64",
-          "digest": {
-            "sha256": "${{ needs.build-binary.outputs.hash-linux-amd64 }}"
-          }
-        }
-
-  # Job 2: Build actual release artifacts
-  build-binary:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      hash-linux-amd64: ${{ steps.hash.outputs.hash-linux-amd64 }}
+      hashes: ${{ steps.hash.outputs.hashes }}
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
         with:
@@ -245,7 +225,7 @@ jobs:
       - name: Build binary
         run: |
           go build -trimpath -ldflags="-s -w \
-            -X main.version=${{ github.ref_name }} \
+            -X main.version=${GITHUB_REF_NAME} \
             -X main.commit=${{ github.sha }} \
             -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -o binary-linux-amd64 .
@@ -254,7 +234,7 @@ jobs:
       - name: Generate hash
         id: hash
         run: |
-          echo "hash-linux-amd64=$(sha256sum binary-linux-amd64 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(sha256sum binary-linux-amd64 | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Upload binary
         uses: actions/upload-artifact@c7d193f32edcb7bfad88892161225aeda64e9392  # v4.0.0
@@ -263,9 +243,23 @@ jobs:
           path: binary-linux-amd64
           retention-days: 90
 
+  # Job 2: Generate SLSA provenance
+  # SECURITY: The generator runs in its own job, isolated from the build
+  provenance:
+    needs: [build]
+    permissions:
+      actions: read     # Detect the GitHub Actions environment
+      id-token: write   # Sign the provenance
+      contents: write   # Upload assets to release
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.0.0
+    with:
+      # Base64-encoded sha256sum output of the artifacts to attest
+      base64-subjects: ${{ needs.build.outputs.hashes }}
+      provenance-name: binary-linux-amd64.intoto.jsonl
+
   # Job 3: Create release with SLSA provenance
   release:
-    needs: [build, build-binary]
+    needs: [build, provenance]
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -299,43 +293,4 @@ jobs:
 
 Secure workflow for building and releasing OCI containers with provenance and SBOM.
 
-### Signed Container Release
-
-Build and push container images with SLSA provenance and SBOM attestations.
-
-```yaml
-name: Secure Container Release
-on:
-  push:
-    tags:
-      - 'v*.*.*'
-
-permissions:
-  contents: read
-
-jobs:
-  # Job 1: Build and push container with attestations
-  build-container:
-    runs-on: ubuntu-latest
-    environment: production
-    permissions:
-      contents: read
-      packages: write      # Push to GitHub Container Registry
-      id-token: write      # Sign with OIDC
-      attestations: write  # Create provenance/SBOM
-    steps:
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
-        with:
-          persist-credentials: false
-
-      # SECURITY: Log in to GHCR using GITHUB_TOKEN (no long-lived credentials)
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d  # v3.0.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # SECURITY: Extract metadata for tags and labels
-      - name: Extract container metadata
-        id: meta
+See [Container Release](container-release.md) for the complete workflow.

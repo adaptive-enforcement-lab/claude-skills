@@ -96,7 +96,7 @@ jobs:
             --tag ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REGISTRY_REPO }}/${{ vars.SERVICE_NAME }}:${{ github.sha }} \
             --tag ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REGISTRY_REPO }}/${{ vars.SERVICE_NAME }}:latest \
             --label "git-commit=${{ github.sha }}" \
-            --label "git-ref=${{ github.ref }}" \
+            --label "git-ref=${GITHUB_REF}" \
             --label "build-date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
             .
 
@@ -309,3 +309,56 @@ jobs:
 
           echo "::error::Health check failed after 10 attempts"
           exit 1
+
+      # SECURITY: Gradual traffic migration (canary deployment)
+      - name: Canary deployment (10% traffic)
+        run: |
+          LATEST_REVISION="${{ steps.verify.outputs.latest-revision }}"
+          CURRENT_REVISION="${{ steps.current.outputs.revision }}"
+
+          if [[ "${CURRENT_REVISION}" != "none" ]]; then
+            # Split traffic: 10% new, 90% old
+            gcloud run services update-traffic ${{ vars.SERVICE_NAME }} \
+              --region ${{ vars.GCP_REGION }} \
+              --to-revisions "${LATEST_REVISION}=10,${CURRENT_REVISION}=90"
+
+            echo "Canary deployment: 10% traffic to new revision"
+            sleep 60  # Wait 1 minute for canary metrics
+          else
+            # First deployment, route all traffic
+            gcloud run services update-traffic ${{ vars.SERVICE_NAME }} \
+              --region ${{ vars.GCP_REGION }} \
+              --to-revisions "${LATEST_REVISION}=100"
+          fi
+
+      # SECURITY: Monitor canary metrics before full rollout
+      - name: Monitor canary metrics
+        run: |
+          LATEST_REVISION="${{ steps.verify.outputs.latest-revision }}"
+
+          # Check Cloud Run metrics for error rate
+          # In production, integrate with monitoring platform (Prometheus, Datadog, etc.)
+          echo "Monitoring canary deployment for ${LATEST_REVISION}"
+          sleep 120  # Wait 2 minutes for metrics
+
+          # Verify error rate is acceptable
+          ERROR_RATE=$(gcloud logging read \
+            "resource.type=cloud_run_revision AND resource.labels.service_name=${{ vars.SERVICE_NAME }} AND resource.labels.revision_name=${LATEST_REVISION} AND severity>=ERROR" \
+            --limit 50 \
+            --format json | jq '. | length')
+
+          if [[ ${ERROR_RATE} -gt 5 ]]; then
+            echo "::error::High error rate detected in canary deployment"
+            exit 1
+          fi
+
+      # SECURITY: Full traffic migration after canary success
+      - name: Complete deployment (100% traffic)
+        run: |
+          LATEST_REVISION="${{ steps.verify.outputs.latest-revision }}"
+
+          gcloud run services update-traffic ${{ vars.SERVICE_NAME }} \
+            --region ${{ vars.GCP_REGION }} \
+            --to-revisions "${LATEST_REVISION}=100"
+          echo "Deployment complete: 100% traffic to ${LATEST_REVISION}"
+```
